@@ -76,11 +76,13 @@ from .bridge import (
     extract_tool_calls_from_text,
     render_tool_bridge_sections,
 )
-# Turn-usage validity contract: ONE owner for both engines.  Since issue
-# #102 this module never populates completion.usage; the contract owns frame
-# validity and the local token estimator (docs/acp-usage-telemetry.md).
+# Turn-usage validity contract: ONE owner for both engines.  completion.usage
+# carries only the contract-built adapter-local estimate; server-reported
+# readings never enter it.  The contract owns frame validity, the local token
+# estimator, and the usage builder (docs/acp-usage-telemetry.md).
 from .parked.usage_contract import (
     estimate_tokens,
+    estimated_completion_usage,
     nonnegative_usage_number,
     usage_update_valid,
 )
@@ -4675,12 +4677,12 @@ class AntigravityACPClient:
                 )
                 conversation_registry.put(affinity_key, state)
 
-            # Issue #102: no server-reported usage is forwarded to
+            # Issue #102: no SERVER-REPORTED usage is forwarded to
             # completion.usage at all (see the completion build below).  The
             # growth/window gates that used to police the prompt-result
-            # breakdown here were retired with the contract that pinned
-            # completion.usage to None; Core's local-estimate fallback
-            # governs compression (docs/acp-usage-telemetry.md).
+            # breakdown here were retired with the contract; the channel now
+            # carries only this adapter's own CJK-aware text estimate
+            # (docs/acp-usage-telemetry.md).
 
             native_reasoning_details = _native_tool_reasoning_details(native_activity)
             message = SimpleNamespace(
@@ -4691,6 +4693,27 @@ class AntigravityACPClient:
                 reasoning=reasoning or None,
                 reasoning_content=reasoning or None,
                 reasoning_details=native_reasoning_details or None,
+            )
+            # Adapter-local usage estimate (usage_contract rule 1): the honest
+            # occupancy anchor is what THIS adapter pushed into the native
+            # session (prior native context + this turn's delta, or the full
+            # replay), never the server's per-turn consumption sum.  The
+            # prompt result's breakdown (cachedReadTokens hop-sums) stays
+            # excluded exactly as #102 pinned it.
+            usage_prompt_est = (
+                prior_native_tokens
+                if (affinity_key and session_id and resumed)
+                else estimate_tokens(full_prompt_text)
+            )
+            usage_reasoning_est = estimate_tokens(reasoning or "")
+            usage_output_est = (
+                estimate_tokens(cleaned_text)
+                + usage_reasoning_est
+                + sum(
+                    estimate_tokens(str(getattr(getattr(call, "function", None), "name", "") or ""))
+                    + estimate_tokens(str(getattr(getattr(call, "function", None), "arguments", "") or ""))
+                    for call in (tool_calls or [])
+                )
             )
             completion = SimpleNamespace(
                 antigravity_native_activity=native_activity,
@@ -4708,14 +4731,9 @@ class AntigravityACPClient:
                         finish_reason="tool_calls" if tool_calls else "stop",
                     )
                 ],
-                # Issue #102: completion.usage is ALWAYS None.  The prompt
-                # result's per-turn usage breakdown is a consumption sum over
-                # the server's internal model calls (cachedReadTokens
-                # hop-sums), never a verified single-request occupancy
-                # reading; forwarding it seeded Core's usage anchor and fired
-                # premature compactions (production S1-S4).  None lets Hermes'
-                # own estimate stand (docs/acp-usage-telemetry.md).
-                usage=None,
+                usage=estimated_completion_usage(
+                    usage_prompt_est, usage_output_est, usage_reasoning_est
+                ),
                 model=session_result.get("effective_model") or model or "antigravity-acp",
             )
             result = completion_to_stream_chunks(completion) if stream else completion

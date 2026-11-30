@@ -61,6 +61,7 @@ CONTRACT_NAMES = {
     "usage_update_valid",
     "estimate_tokens",
     "transcript_tokens",
+    "estimated_completion_usage",
 }
 FORBIDDEN_OWN_NAMES = CONTRACT_NAMES | {f"_{name}" for name in CONTRACT_NAMES}
 

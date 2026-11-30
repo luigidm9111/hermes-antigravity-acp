@@ -1056,7 +1056,8 @@ def test_session_rotates_proactively_before_native_token_limit(monkeypatch) -> N
 
     monkeypatch.setattr(client, "_run_prompt", first_run)
     first = client.chat.completions.create(model="gemini-test", messages=first_messages)
-    assert first.usage is None
+    assert first.usage is not None  # server-reported usage never synthesized; estimate only
+    assert first.usage.completion_tokens == client_module.estimate_tokens("first answer")
     assert first.antigravity_usage_telemetry["context_occupancy"] is None
     assert all(value is None for value in first.antigravity_usage_telemetry["request_usage"].values())
 
@@ -1072,7 +1073,8 @@ def test_session_rotates_proactively_before_native_token_limit(monkeypatch) -> N
     second = client.chat.completions.create(model="gemini-test", messages=second_messages)
     assert seen and seen[-1][1] == "aging-session"
     assert "Hermes continuation delta" in seen[-1][0]
-    assert second.usage is None
+    assert second.usage is not None
+    assert second.usage.completion_tokens == client_module.estimate_tokens("second answer")
     assert second.antigravity_usage_telemetry["context_occupancy"] is None
     assert all(value is None for value in second.antigravity_usage_telemetry["request_usage"].values())
 
@@ -1104,7 +1106,8 @@ def test_session_rotates_proactively_before_native_token_limit(monkeypatch) -> N
     assert seen and seen[-1][1] == ""
     assert "Hermes continuation delta" not in seen[-1][0]
     assert "third request" in seen[-1][0]
-    assert third.usage is None
+    assert third.usage is not None
+    assert third.usage.completion_tokens == client_module.estimate_tokens("third answer")
     assert third.antigravity_usage_telemetry["context_occupancy"] is None
     assert all(value is None for value in third.antigravity_usage_telemetry["request_usage"].values())
 
@@ -1446,8 +1449,8 @@ def test_non_protocol_tool_response_example_is_preserved(monkeypatch) -> None:
 
 
 
-def test_completion_reports_usage_unavailable_instead_of_fabricated_zero(monkeypatch) -> None:
-    _, client, _ = _load(monkeypatch)
+def test_completion_reports_adapter_estimate_instead_of_fabricated_zero(monkeypatch) -> None:
+    _, client, client_module = _load(monkeypatch)
 
     def fake_run_prompt(prompt_text, **kwargs):
         kwargs["session_result"].update(session_id="session-usage")
@@ -1460,7 +1463,8 @@ def test_completion_reports_usage_unavailable_instead_of_fabricated_zero(monkeyp
         messages=[{"role": "user", "content": "hello"}],
     )
 
-    assert completion.usage is None
+    assert completion.usage is not None  # adapter estimate, never server readings
+    assert completion.usage.completion_tokens == client_module.estimate_tokens("done")
     assert completion.choices[0].message.content == "done"
     telemetry = completion.antigravity_usage_telemetry
     assert telemetry["schema_id"] == "antigravity-acp-usage-v1"
@@ -1481,7 +1485,7 @@ def test_completion_reports_usage_unavailable_instead_of_fabricated_zero(monkeyp
     assert "hello" not in json.dumps(telemetry)
 
 
-def test_stream_usage_chunk_preserves_unavailable_usage(monkeypatch) -> None:
+def test_stream_usage_chunk_carries_adapter_estimate(monkeypatch) -> None:
     _, client, client_module = _load(monkeypatch)
 
     def fake_run_prompt(prompt_text, **kwargs):
@@ -1505,7 +1509,8 @@ def test_stream_usage_chunk_preserves_unavailable_usage(monkeypatch) -> None:
         stream=True,
     )
 
-    assert chunks[-1].usage is None
+    assert chunks[-1].usage is not None  # adapter estimate, never server readings
+    assert chunks[-1].usage.completion_tokens == client_module.estimate_tokens("done")
     assert chunks.antigravity_usage_telemetry is bridged["telemetry"]
     assert chunks.antigravity_usage_telemetry["status"] == "unavailable"
     assert all(

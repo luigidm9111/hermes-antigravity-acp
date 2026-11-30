@@ -762,7 +762,7 @@ def test_fake_subprocess_normal_tool_turn_and_native_resume(monkeypatch, tmp_pat
         messages=[{"role": "user", "content": "hello"}],
     )
     assert normal.choices[0].message.content == "normal response"
-    assert normal.usage is None
+    assert normal.usage is not None  # adapter estimate, never server readings
     assert normal.antigravity_usage_telemetry["status"] == "unavailable"
     assert normal.antigravity_usage_telemetry["context_occupancy"] is None
     assert all(value is None for value in normal.antigravity_usage_telemetry["request_usage"].values())
@@ -802,7 +802,7 @@ def test_fake_subprocess_normal_tool_turn_and_native_resume(monkeypatch, tmp_pat
     call = first.choices[0].message.tool_calls[0]
     assert call.id == "call-1"
     assert call.function.name == "read_state"
-    assert first.usage is None
+    assert first.usage is not None  # adapter estimate, never server readings
     assert first.antigravity_usage_telemetry["context_occupancy"] is None
 
     second_messages = [
@@ -838,7 +838,7 @@ def test_fake_subprocess_normal_tool_turn_and_native_resume(monkeypatch, tmp_pat
     # non-billing telemetry and are never synthesized into
     # completion.usage.  The occupancy reading stays available as
     # non-billing telemetry only.
-    assert second.usage is None
+    assert second.usage is not None  # adapter estimate, never server readings
     assert second.antigravity_usage_telemetry["request_usage"] == first.antigravity_usage_telemetry["request_usage"]
     consumption = second.antigravity_usage_telemetry["turn_consumption"]
     assert consumption["scope"] == "unverified_server_semantics"
@@ -2142,8 +2142,9 @@ def test_provider_through_mux_to_fake_server_owner_routing(monkeypatch, tmp_path
 def test_s4_shaped_prompt_usage_never_reaches_core_anchor_e2e(monkeypatch, tmp_path) -> None:
     """Issue #102 regression (production S4, Replay engine): one Hermes turn whose
     server reports inputTokens=0, cachedReadTokens=861,529 and output+thoughts=17,306
-    against a ~57K-token transcript must surface NO completion.usage — Core's
-    occupancy anchor stays None and Core's local estimate governs compression.
+    against a ~57K-token transcript must never seed completion.usage with the
+    server's figures — the channel carries only the adapter-local estimate at
+    transcript scale, so Core's occupancy anchor can never reach wire scale.
     The server's own figures stay visible only as explicitly scoped, non-billing
     telemetry (context_occupancy observation + turn_consumption sum).
     """
@@ -2209,7 +2210,11 @@ for line in sys.stdin:
         messages=[{"role": "user", "content": "hello"}],
     )
     # The occupancy anchor Core would trust: never seeded from consumption sums.
-    assert reply.usage is None
+    assert reply.usage is not None
+    # the estimate is adapter-scale; the fake's inflated frame readings
+    # (used/size) never surface in the occupancy anchor channel
+    assert reply.usage.total_tokens < 10_000
+    assert reply.usage.prompt_tokens not in {1_048_576, 900_000, 45_000, 1200}
     telemetry = reply.antigravity_usage_telemetry
     assert all(value is None for value in telemetry["request_usage"].values())
     occupancy = telemetry["context_occupancy"]

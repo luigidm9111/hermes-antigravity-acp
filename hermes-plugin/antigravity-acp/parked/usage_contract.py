@@ -2,19 +2,26 @@
 
 The Replay engine (the parent package's flat modules) and the Parked-MCP
 engine (this subpackage) must treat server-reported usage with IDENTICAL
-rules.  Since issue #102 the contract is:
+rules.  The contract is:
 
-1. ``completion.usage`` is ALWAYS ``None``.  Hermes Core treats
-   ``completion.usage.prompt_tokens`` as the authoritative single-request
-   context occupancy (agent/usage_anchor.py, agent/turn_context_compaction.py).
-   The ACP ``session/prompt`` result ``usage`` is a per-turn CONSUMPTION sum
+1. ``completion.usage`` carries ONLY an adapter-local token ESTIMATE built by
+   :func:`estimated_completion_usage` — a CJK-aware count of the text this
+   adapter actually sent into the native session and received back from it.
+   It is labelled an estimate at every surface that consumes it; it is never
+   presented as a provider-measured reading.  Hermes Core treats
+   ``completion.usage.prompt_tokens`` as the single-request context occupancy
+   anchor (agent/usage_anchor.py, agent/turn_context_compaction.py), and the
+   adapter is the only party that sees the exact serialized prompt the native
+   session holds, so its estimate is the honest anchor — strictly better than
+   Core's chars//4 fallback, which under-counts CJK transcripts ~4x.
+   The issue #102 invariant survives in full force for SERVER-REPORTED data:
+   the ACP ``session/prompt`` result ``usage`` is a per-turn CONSUMPTION sum
    over the server's internal model calls — ``cachedReadTokens`` accumulates
    each internal hop's cached prefix and can exceed the durable transcript by
    an order of magnitude (2026-11-26 samples: 861,529 cache-read against a
-   ~57K transcript; 6.03M against ~140K).  No field on the current ACP surface
-   is a verified single-request occupancy reading, so nothing may seed
-   ``completion.usage``; ``None`` routes Core to its designed local-estimate
-   fallback and normal context compaction keeps working.
+   ~57K transcript; 6.03M against ~140K) — and NO server-reported reading may
+   ever appear in ``completion.usage``.  Only values derived from text this
+   adapter itself observed are eligible.
 2. ``usage_update`` frames are protocol-validated here (whole-frame validity)
    and captured ONLY as explicitly-scoped, ``is_billing_usage: False``
    provider telemetry (observations, turn sums, durable deltas).
@@ -38,6 +45,7 @@ policy.
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 from typing import Any
 
 
@@ -113,6 +121,32 @@ def transcript_tokens(messages: list[dict[str, Any]]) -> int:
                     str(fn.get("arguments") or "")
                 )
     return total
+
+
+def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
+                               reasoning_tokens: int = 0) -> SimpleNamespace:
+    """Build the one ``completion.usage`` object shape both engines may return.
+
+    Every field is an adapter-local :func:`estimate_tokens` reading over text
+    this adapter itself sent or received — never a server-reported value
+    (module contract rule 1).  ``prompt_tokens`` is the adapter's estimate of
+    the full context the native session holds for this request;
+    ``completion_tokens`` is this turn's generated output (its
+    ``reasoning_tokens`` subset reported separately, OpenAI shape).  Cache
+    buckets stay absent: the adapter observes no cache accounting, and an
+    absent bucket is honest where a zero would be a claim.
+    """
+    prompt = max(0, int(prompt_tokens))
+    completion = max(0, int(completion_tokens))
+    reasoning = min(max(0, int(reasoning_tokens)), completion)
+    usage = SimpleNamespace(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=prompt + completion,
+    )
+    if reasoning:
+        usage.completion_tokens_details = SimpleNamespace(reasoning_tokens=reasoning)
+    return usage
 
 
 _CJK_RANGES = (
