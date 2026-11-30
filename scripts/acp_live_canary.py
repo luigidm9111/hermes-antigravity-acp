@@ -486,6 +486,13 @@ def _usage_verdict(turns: list[dict[str, Any]]) -> tuple[str, str]:
     is a regression.  When the server never reported usage the contamination
     channel was not exercised, but the estimate channel is still verified
     present and marked.
+
+    3. floor — the surfaced total must cover the transcript the canary
+       INDEPENDENTLY observed for that turn (`local_estimate_tokens`): the
+       adapter's estimate prices a superset of that text (system prompt,
+       tools, sent transcript, generated output), so a surfaced total BELOW
+       the observed transcript is an estimate no honest builder produced
+       (round-2 review P2: a marked but arbitrary value must not pass).
     """
     if not turns:
         return "no_judged_turns", "fail"
@@ -493,8 +500,14 @@ def _usage_verdict(turns: list[dict[str, Any]]) -> tuple[str, str]:
         return "surfaced_consumption_sum", "fail"
     if not all(t["engine_surfaced_usage"] for t in turns):
         return "usage_channel_missing", "fail"
-    if not all(t.get("estimate_marked") for t in turns):
+    if not all(t.get("estimate_marked") is True for t in turns):
         return "usage_provenance_unmarked", "fail"
+    if any(
+        isinstance(t.get("surfaced_total"), (int, float))
+        and t["surfaced_total"] < t["local_estimate_tokens"]
+        for t in turns
+    ):
+        return "estimate_below_observed_transcript", "fail"
     if not any(t["server_reported"] for t in turns):
         return "estimated_no_server_report", "pass"
     return "estimated_usage", "pass"
@@ -1595,7 +1608,11 @@ def run_parked(args, module, recorder: FrameRecorder, evidence_dir: Path,
                     "server_reported": raw_usage is not None,
                     "engine_surfaced_usage": usage is not None,
                     "surfaced_matches_server_reading": bool(surfaced & reported),
-                    "estimate_marked": bool(getattr(usage, "estimated", False)),
+                    # STRICT provenance marker: only the contract builder
+                    # stamps ``estimated=True``; a truthy non-boolean is not
+                    # the contract's stamp (round-2 review P2).
+                    "estimate_marked": getattr(usage, "estimated", False) is True,
+                    "surfaced_total": None if usage is None else getattr(usage, "total_tokens", None),
                     "local_estimate_tokens": local,
                 })
             server_report_status, verdicts["usage_contract"] = _usage_verdict(usage_turns)

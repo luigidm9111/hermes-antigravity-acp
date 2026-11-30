@@ -833,7 +833,14 @@ class Conversation:
                     answer_text, answer_images = tool_answer(
                         decision.tool_results.get(call.id, ""), self._seen_sys_msgs
                     )
-                    self._sent_est += estimate_tokens(answer_text)  # the tool result enters the server context
+                    # The tool result (text AND images) enters the server
+                    # context here; _start_prompt is not called on this
+                    # branch, so images must be priced at this point too
+                    # (round-2 review P1).
+                    self._sent_est += (
+                        estimate_tokens(answer_text)
+                        + image_estimate_tokens(len(answer_images or ()))
+                    )
                     call.answer(answer_text, answer_images)
                 self.handed = []
                 self.last_activity = time.monotonic()
@@ -1102,19 +1109,31 @@ class Conversation:
             call.answer("session retired", is_error=True)  # straggler from a retired session (M1)
             return
         if (call.name, canonical_args(call.arguments)) in self.guard:
-            self.guard_refusals += 1
-            # The server GENERATED this call and will see the GUARD_TEXT tool
-            # result: both occupy the native context even though the adapter
-            # never hands the call to Hermes.  Charge them to the turn's
-            # output estimate so later resumes do not under-count.
+            refusals = 0
             with self.lock:
-                self._gen_output_est += (
-                    estimate_tokens(str(call.name or ""))
-                    + estimate_tokens(canonical_args(call.arguments))
-                    + estimate_tokens(GUARD_TEXT)
-                )
+                # Re-check generation under the lock (round-2 review P2):
+                # _retire may have advanced gen and reset the counters
+                # between the fast-path check and this acquisition — a stale
+                # callback must not charge or increment the NEW session.
+                stale = gen != self.gen
+                if not stale:
+                    self.guard_refusals += 1
+                    refusals = self.guard_refusals
+                    # The server GENERATED this call and will see the
+                    # GUARD_TEXT tool result: both occupy the native context
+                    # even though the adapter never hands the call to Hermes.
+                    # Charge them to the turn's output estimate so later
+                    # resumes do not under-count.
+                    self._gen_output_est += (
+                        estimate_tokens(str(call.name or ""))
+                        + estimate_tokens(canonical_args(call.arguments))
+                        + estimate_tokens(GUARD_TEXT)
+                    )
+            if stale:
+                call.answer("session retired", is_error=True)
+                return
             call.answer(GUARD_TEXT, is_error=True)  # replay guard: never handed to Hermes twice
-            if self.guard_refusals >= 2:
+            if refusals >= 2:
                 self.events.put((gen, "guard-loop", None))
             return
         self.last_activity = time.monotonic()

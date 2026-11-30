@@ -601,9 +601,11 @@ def test_parked_malformed_usage_never_enters_the_estimate(
 
 
 def test_parked_usage_verdict_decision_table(canary):
-    def turn(reported, surfaced, collides=False, marked=True):
+    def turn(reported, surfaced, collides=False, marked: object = True, total=1000, local=100):
         return {"server_reported": reported, "engine_surfaced_usage": surfaced,
-                "surfaced_matches_server_reading": collides, "estimate_marked": marked}
+                "surfaced_matches_server_reading": collides, "estimate_marked": marked,
+                "surfaced_total": total if surfaced else None,
+                "local_estimate_tokens": local}
     # estimate present, server reported, no collision -> PASS
     assert canary._usage_verdict([turn(True, True)]) == ("estimated_usage", "pass")
     # surfaced bucket equal to a server reading -> FAIL (anchor contamination)
@@ -615,8 +617,14 @@ def test_parked_usage_verdict_decision_table(canary):
     # (a transformed server sum passes equality checks but never the marker)
     assert canary._usage_verdict([turn(True, True)]) == ("estimated_usage", "pass")
     assert canary._usage_verdict([turn(True, True, marked=False)]) == ("usage_provenance_unmarked", "fail")
+    # a TRUTHY non-boolean is not the contract's stamp (strict is True)
+    assert canary._usage_verdict([turn(True, True, marked=1)]) == ("usage_provenance_unmarked", "fail")
     assert canary._usage_verdict(
         [turn(True, True), turn(True, True, marked=False)]) == ("usage_provenance_unmarked", "fail")
+    # marked but ARBITRARY: a surfaced total below the transcript the canary
+    # independently observed cannot come from pricing that transcript
+    assert canary._usage_verdict(
+        [turn(True, True, total=50, local=100)]) == ("estimate_below_observed_transcript", "fail")
     # server never reported: estimate verified, contamination unexercised
     assert canary._usage_verdict([turn(False, True)]) == ("estimated_no_server_report", "pass")
     # degenerate run with no judged turns -> FAIL

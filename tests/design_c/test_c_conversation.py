@@ -879,6 +879,44 @@ def test_degenerate_nudge_clears_completed_cache_before_reissue(tmp_path):
         conv.close()
 
 
+def test_resume_held_tool_result_images_are_priced_in_sent_estimate(tmp_path):
+    """Round-2 review P1: resume_held answers handed calls directly (no
+    ``_start_prompt`` on that branch); tool-result images must be priced at
+    that point or they never reach Core's authoritative anchor."""
+    from antigravity_acp_mcp.usage_contract import image_estimate_tokens
+
+    conv, log = _make_m3_conv(tmp_path, [[
+        {"call": {"name": "fetch", "arguments": {"k": "r1"}}, "retry_on_error": False},
+        {"call": {"name": "fetch", "arguments": {"k": "r2"}}, "retry_on_error": True},
+        {"call": {"name": "fetch", "arguments": {"k": "r1"}}},
+        {"echo_last": True},
+    ]])
+    try:
+        msgs = [SYS, U1]
+        r1 = conv.run(msgs, TOOLS, "m")
+        assert [c.arguments for c in r1["tool_calls"]] == [{"k": "r1"}]
+        _inject_drop_on_sends(conv.server, {1, 2})
+        image_row = {
+            "role": "tool",
+            "tool_call_id": r1["tool_calls"][0].id,
+            "content": [
+                {"type": "text", "text": "frame"},
+                {"type": "image_url",
+                 "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}},
+            ],
+        }
+        before = conv._sent_est
+        msgs += [asst(r1["tool_calls"]), image_row]
+        conv.run(msgs, TOOLS, "m")
+        delta = conv._sent_est - before
+        assert delta >= image_estimate_tokens(1), (
+            "resume_held answered a handed call with an image result that was "
+            "never priced into the sent-context estimate"
+        )
+    finally:
+        conv.close()
+
+
 def test_resume_held_clears_prior_round_cache_while_preserving_handed_round(tmp_path):
     conv, log = _make_m3_conv(tmp_path, [[
         {"call": {"name": "fetch", "arguments": {"k": "r1"}}, "retry_on_error": False},

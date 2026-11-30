@@ -1086,6 +1086,51 @@ def test_continuation_occupancy_ledger_charges_delta_once(monkeypatch) -> None:
         "second answer") + est("pondering the second request carefully")
 
 
+def test_failover_new_session_anchors_on_full_replay_not_old_prior(monkeypatch) -> None:
+    """Round-2 review P1: a mid-request failover creates a NEW session and a
+    later same-session correction resumes THAT session (final resumed=True).
+    The ledger must not reuse the OLD session's prior_native_tokens — session
+    IDENTITY, not the resume intent, proves continuity; the full replay text
+    is the anchor for the session this request actually established."""
+    _, client, client_module = _load(monkeypatch)
+    est = client_module.estimate_tokens
+
+    first_messages = [{"role": "user", "content": "first request"}]
+
+    def first_run(prompt_text, **kwargs):
+        kwargs["session_result"].update(session_id="old-session", resumed=False)
+        return "first answer", ""
+
+    monkeypatch.setattr(client, "_run_prompt", first_run)
+    client.chat.completions.create(model="gemini-test", messages=first_messages)
+
+    second_messages = [
+        *first_messages,
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "second request"},
+    ]
+    seen: dict[str, object] = {}
+
+    def second_run(prompt_text, **kwargs):
+        seen["full"] = kwargs["full_prompt_text"]
+        seen["resume_arg"] = kwargs["resume_session_id"]
+        # failover created a NEW session; the correction resumed THAT one
+        kwargs["session_result"].update(session_id="failover-session", resumed=True)
+        return "second answer", ""
+
+    monkeypatch.setattr(client, "_run_prompt", second_run)
+    reply = client.chat.completions.create(model="gemini-test", messages=second_messages)
+    # The original decision WAS a continuation of the old session...
+    assert seen["resume_arg"] == "old-session"
+    # ...but the surviving session is new: anchor = full replay, not prior+delta.
+    assert reply.usage.prompt_tokens == est(str(seen["full"]))
+    registry = client_module.conversation_registry
+    affinity = client_module._conversation_affinity(second_messages, client._acp_cwd)
+    state = registry.get(affinity)
+    assert state is not None
+    assert state.native_tokens == reply.usage.prompt_tokens + reply.usage.completion_tokens
+
+
 def test_fresh_replay_with_resumed_correction_anchors_on_full_replay(monkeypatch) -> None:
     """Round-1 review P1: a resumed flag reported by a later correction
     attempt must not anchor the estimate on the ZERO prior of a fresh-replay

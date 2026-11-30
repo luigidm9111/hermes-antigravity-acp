@@ -37,15 +37,25 @@ correction attempt resumes) anchors on the full replay text, image blocks are
 priced at Core's live per-image cost (`agent.image_token_cost`, not base64
 text length) because a valid anchor makes Core skip its own image-aware rough
 estimate, and the registry retains the FULL generated output (text, reasoning,
-tool names and arguments), not just the surfaced answer.
+tool names and arguments), not just the surfaced answer. Two deliberate
+divergences: the rotation checkpoint saturates at the native token limit while
+the surfaced estimate does not (above the cap saturation forces the next
+rotation and the anchor keeps the honest scale), and video blocks ride the
+flat per-image price as a documented approximation.
 
-Known interaction: Core's `calibrate_from_usage` observes the prompt figure of
-every response, so for ACP turns it observes this estimate. Because the
-estimate prices images at the table's current value, the calibration residual
-is self-confirming and key-scoped to the adapter's `(model, base_url)`;
-estimator noise is bounded by Core's plausibility gate. This is accepted, not
-accidental: the alternative (no usage at all) is the #102 blind spot this
-revision closes.
+Known interaction (accepted limitation): Core's `normalize_usage` reads only
+the numeric buckets, so the `estimated` marker does NOT survive into Core's
+accounting — `calibrate_from_usage` and the usage anchor see the estimate as
+if it were a measured reading. Pricing images at the table's current value
+makes the calibration residual usually self-confirming, but the adapter's
+rendered transcript and Core's text-only delta are computed differently, so
+plausible estimator noise can persist into the EMA (key-scoped to the
+adapter's `(model, base_url)`). Closing this properly needs an upstream Core
+contract: preserve estimate provenance through `normalize_usage` and skip
+image-cost calibration for estimated rows while still anchoring context
+occupancy. Until then this is an accepted limitation, not a claim of exactness
+— and the alternative (no usage at all) is the #102 blind spot this revision
+closes.
 
 The rule is semantic, not numeric: no magnitude gate can make a consumption sum
 safe as an occupancy anchor, and no gate is needed either — the estimate
@@ -278,13 +288,18 @@ an endurance test:
   direct-child teardown.
 - Semantic regression (`usage_contract` verdict): for EVERY judged turn, the
   server's actual prompt-result usage is read off the wire and the engine's
-  surfaced `completion.usage` is inspected. Surfaced estimate present and no
-  surfaced bucket equal to any server-reported figure → `estimated_usage`
-  PASS. Any surfaced bucket equal to the server's breakdown →
-  `surfaced_consumption_sum` FAIL, exactly reproducing the production breach
-  shape. Missing usage channel entirely → `usage_channel_missing` FAIL.
-  Server never reported usage → the contamination channel was not exercised
-  (`estimated_no_server_report`), noted in the summary.
+  surfaced `completion.usage` is inspected against three independent signals.
+  Any surfaced bucket equal to a server-reported figure →
+  `surfaced_consumption_sum` FAIL (production breach shape, checked first).
+  Missing usage channel → `usage_channel_missing` FAIL. Marker not strictly
+  `estimated=True` → `usage_provenance_unmarked` FAIL (a hand-built or
+  transformed reading cannot carry the contract builder's stamp). Surfaced
+  total below the transcript the canary independently estimated for that turn
+  → `estimate_below_observed_transcript` FAIL (a marked but arbitrary value
+  cannot price less than the text it must have covered). All signals clean →
+  `estimated_usage` PASS. Server never reported usage → the contamination
+  channel was not exercised (`estimated_no_server_report`), noted in the
+  summary.
 - NOT covered by the canary (CI-only or unverified): long multi-hour
   endurance, real Core-side compaction decisions in the canary process, and
   anchor lifecycle across restarts. Treat those as NOT RUN unless separately

@@ -145,7 +145,12 @@ def test_engines_never_rebind_a_contract_name() -> None:
 def test_only_the_contract_builds_the_usage_shape() -> None:
     """Name-binding gates miss a hand-rolled ``SimpleNamespace(prompt_tokens=...)``
     and a differently named builder.  Shape construction itself is the pin:
-    no plugin module except the contract may construct a usage-shaped object."""
+    no plugin module except the contract may construct a usage-shaped object.
+    This is a narrow regression pin, not comprehensive provenance enforcement:
+    alias constructors, ``**kwargs`` splats, and attribute-assignment shapes
+    are out of scope by design (the marker verdict in the live canary covers
+    what this AST gate cannot see).
+    """
     offenders: dict[str, list[int]] = {}
     for path in sorted(PLUGIN_DIR.rglob("*.py")):
         if path == CONTRACT_FILE:

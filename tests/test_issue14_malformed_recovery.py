@@ -242,6 +242,38 @@ def test_duplicate_regeneration_rejects_blocked_tool(monkeypatch):
     assert len(turns) == 3
 
 
+def test_correction_discarded_outputs_are_charged_to_usage_ledger(monkeypatch) -> None:
+    """Round-2 review P2: the ungrounded reply, the malformed envelope and
+    both correction instructions stay in the SAME native session; the usage
+    ledger must charge them, not only the final surfaced output."""
+    _, client, client_module = _load(monkeypatch)
+    _fake_run_prompt(
+        client,
+        monkeypatch,
+        [
+            "I inspected router.py:42 and found a race.",  # ungrounded -> gate
+            _malformed_call(),  # malformed inside read-evidence correction
+            _valid_call(),  # regenerated (final)
+        ],
+    )
+
+    completion = _create(client)
+    est = client_module.estimate_tokens
+    dropped = (
+        est("I inspected router.py:42 and found a race.")
+        + est(client_module._READ_EVIDENCE_CORRECTION)
+        + est(_malformed_call())
+        + est(client_module._MALFORMED_TOOL_CALL_CORRECTION)
+    )
+    final_call = est("read_file") + est(json.dumps({"path": "router.py"}))
+    # Exact within whitespace noise of the cleaned final text: the discarded
+    # attempts are charged ONCE each, the final output once.
+    assert abs(completion.usage.completion_tokens - (dropped + final_call)) <= 2, (
+        f"completion_tokens={completion.usage.completion_tokens}, "
+        f"expected~={dropped + final_call} (dropped={dropped}, final={final_call})"
+    )
+
+
 def test_malformed_in_read_evidence_correction_recovers_in_same_session(monkeypatch) -> None:
     """One malformed read-evidence turn recovers with one same-session regeneration."""
     _, client, _ = _load(monkeypatch)
