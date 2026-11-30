@@ -294,10 +294,12 @@ an endurance test:
   Missing usage channel → `usage_channel_missing` FAIL. Marker not strictly
   `estimated=True` → `usage_provenance_unmarked` FAIL. The marker is a stamp
   CONVENTION (a boolean any hand-built object could set), not proof by
-  itself: what makes it meaningful is the AST shape gate (only the contract
-  module may construct usage-shaped objects in the plugin tree) plus the
-  floor below — together they make a forged marker price an arbitrary value
-  that fails. Non-numeric or negative totals → `surfaced_total_not_numeric`
+  itself: the AST shape gate (only the contract module may construct
+  usage-shaped objects in the plugin tree) and the floor below are BOUNDED
+  checks, not proof — they catch the historical breach shape and any
+  under-pricing of the observed transcript, but a deliberately forged value
+  that is marked, non-colliding, and above the transcript floor would pass.
+  Non-numeric or negative totals → `surfaced_total_not_numeric`
   FAIL (fail closed). Surfaced total below the transcript the canary
   independently estimated for that turn → `estimate_below_observed_transcript`
   FAIL (a marked but arbitrary value cannot price less than the text it must

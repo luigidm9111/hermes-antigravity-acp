@@ -500,6 +500,19 @@ class _AcpEarlyExitError(RuntimeError):
         self.acp_retry_class = acp_retry_class
 
 
+class _ResumeIdentityMismatchError(RuntimeError):
+    """session/resume reported a DIFFERENT session id (round-4 review P1).
+
+    Raised ONLY by the local pre-prompt identity check in ``_session`` —
+    never derived from server error text — so the bounded rebuild machinery
+    may classify it as a resume miss with no risk of replaying after native
+    side effects: the rejected attempt never reached session/prompt.
+    ``_resume_session_missing`` deliberately does NOT match free text for
+    this condition, so an unrelated server error naming this phrase can
+    never arm an unsafe full replay.
+    """
+
+
 class _AcpCancelledError(RuntimeError):
     """Hermes interrupt cancelled this request (issue #23).
 
@@ -3521,11 +3534,6 @@ def _resume_session_missing(exc: BaseException) -> bool:
         or "donech for checkpoint" in text
         or "agent executor error" in text
         or "agent execution terminated due to error" in text
-        # Round-3 review P1: session/resume reporting a DIFFERENT session id
-        # means the requested session was not confirmed — treat it exactly
-        # like a missing session (one full replay into a fresh session)
-        # instead of sending the delta into an unconfirmed context.
-        or "resume identity mismatch" in text
     )
 
 
@@ -4376,11 +4384,10 @@ class AntigravityACPClient:
             # native session: their generated output and the appended
             # correction instruction occupy context even though only the
             # final attempt is surfaced (round-2 review P2).  Accumulate them
-            # for the occupancy ledger.  (The duplicate no-progress loop
-            # replays into FRESH sessions each attempt — abandoned sessions
-            # never occupy the final one; the small over-count when a
-            # malformed charge later rides a session that a fresh replay
-            # abandons is bounded by the request-wide correction budgets.)
+            # for the occupancy ledger.  Charges belonging to an ABANDONED
+            # session are reset: the read-evidence/scratch loops reset on
+            # session_rebuilt, and the duplicate no-progress loop resets at
+            # every fresh replay (round-3 review P2).
             dropped_output_est = [0]
             tool_calls, cleaned_text, session_result, reasoning, malformed_corrections_used = (
                 self._extract_with_malformed_recovery(
@@ -4542,6 +4549,14 @@ class AntigravityACPClient:
                         # previously discarded output; those charges are
                         # stale for the surviving session (round-3 review P2).
                         dropped_output_est[0] = 0
+                    elif session_result.get("sent_prompt_text"):
+                        # Same-session correction: carry the SURVIVING
+                        # session's establishing prompt forward so the ledger
+                        # anchor survives the swap of session_result dicts
+                        # (round-4 review P2).
+                        correction_result.setdefault(
+                            "sent_prompt_text", session_result["sent_prompt_text"]
+                        )
                     tool_calls, cleaned_text, session_result, reasoning, _used = (
                         self._extract_with_malformed_recovery(
                             response_text,
@@ -4640,6 +4655,14 @@ class AntigravityACPClient:
                         # previously discarded output; those charges are
                         # stale for the surviving session (round-3 review P2).
                         dropped_output_est[0] = 0
+                    elif session_result.get("sent_prompt_text"):
+                        # Same-session correction: carry the SURVIVING
+                        # session's establishing prompt forward so the ledger
+                        # anchor survives the swap of session_result dicts
+                        # (round-4 review P2).
+                        correction_result.setdefault(
+                            "sent_prompt_text", session_result["sent_prompt_text"]
+                        )
                     tool_calls, cleaned_text, session_result, reasoning, _used = (
                         self._extract_with_malformed_recovery(
                             response_text,
@@ -5415,11 +5438,12 @@ class AntigravityACPClient:
                             f"{resume_session_id[:12]!r}; refusing to send "
                             "session/prompt to an unconfirmed session."
                         )
-                    # Ordinary resume: classify as a resume miss so the
-                    # bounded transport machinery rebuilds with ONE full
+                    # Ordinary resume: raise the dedicated local-only error so
+                    # the bounded transport machinery rebuilds with ONE full
                     # replay into a fresh session instead of continuing in an
-                    # unconfirmed one.
-                    raise RuntimeError(
+                    # unconfirmed one.  A dedicated class (not free text) so
+                    # no server error can ever arm this replay.
+                    raise _ResumeIdentityMismatchError(
                         "Antigravity ACP resume refused: session/resume reported "
                         f"session {reported_session_id[:12]!r} instead of the "
                         f"requested {resume_session_id[:12]!r}; the requested "
@@ -5741,6 +5765,7 @@ class AntigravityACPClient:
             if remaining <= 0:
                 raise TimeoutError("Timed out before Antigravity ACP prompt could complete.")
             attempt_activity: dict[str, Any] = {}
+            attempt_established_session = not next_resume
             try:
                 outcome = self._run_prompt_once(
                     next_text,
@@ -5795,7 +5820,14 @@ class AntigravityACPClient:
                         "for malformed tool-call correction; refusing to replay the "
                         "prompt outside the original session."
                     ) from exc
-                if next_resume and not resume_miss_replayed and _resume_session_missing(exc):
+                if (
+                    next_resume
+                    and not resume_miss_replayed
+                    and (
+                        isinstance(exc, _ResumeIdentityMismatchError)
+                        or _resume_session_missing(exc)
+                    )
+                ):
                     logger.info(
                         "Antigravity ACP session %s is unavailable; rebuilding with one full replay.",
                         next_resume[:12],
@@ -5871,14 +5903,18 @@ class AntigravityACPClient:
                         "to trust a response from an unconfirmed session."
                     )
             if session_result is not None:
-                # The occupancy ledger must price the session that SURVIVED:
-                # a resume-miss/failover rebuild abandoned every context the
-                # earlier attempts (and their discarded correction outputs)
-                # occupied, and the prompt actually sent may differ from the
-                # caller's original full_prompt_text (round-3 review P2).
+                # The occupancy ledger must price the session that SURVIVED.
+                # sent_prompt_text records the prompt that ESTABLISHED the
+                # surviving session (fresh create or rebuild) — never a later
+                # in-session correction delta, which would collapse the
+                # anchor onto the instruction text (round-4 review P2).
+                # session_rebuilt tells correction loops that every charge
+                # accumulated before this call belonged to an abandoned
+                # session.
                 if resume_miss_replayed or failovers:
                     session_result["session_rebuilt"] = True
-                session_result["sent_prompt_text"] = next_text
+                if attempt_established_session:
+                    session_result["sent_prompt_text"] = next_text
             return outcome
 
     def _run_prompt_once(
