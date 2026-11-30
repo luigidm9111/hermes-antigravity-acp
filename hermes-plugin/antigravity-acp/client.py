@@ -4361,6 +4361,15 @@ class AntigravityACPClient:
             timeout_seconds = _effective_timeout(timeout)
             started = time.monotonic()
             session_result: dict[str, Any] = {}
+            # The occupancy ledger's anchor: the prompt that ESTABLISHED the
+            # surviving session (fresh create or rebuild), written by
+            # _run_prompt_traced directly into this one holder.  It is NOT a
+            # session_result dict key: every correction/extraction path swaps
+            # session_result dicts, and anchors lost across a swap silently
+            # under-priced the survivor (round-4/round-5 review P2s).  Empty
+            # means no fresh attempt established a session this request (pure
+            # continuation), and the ledger falls back to full_prompt_text.
+            sent_anchor: list[str] = []
             response_text, reasoning = self._run_prompt(
                 prompt_text,
                 timeout_seconds=timeout_seconds,
@@ -4373,6 +4382,7 @@ class AntigravityACPClient:
                 image_blocks=image_blocks,
                 replay_image_blocks=replay_image_blocks,
                 thinking_level=requested_thinking_level,
+                sent_anchor=sent_anchor,
             )
             tool_calls: list[Any] = []
             cleaned_text = ""
@@ -4404,6 +4414,7 @@ class AntigravityACPClient:
                     started=started,
                     reasoning=reasoning,
                     dropped_output_acc=dropped_output_est,
+                    sent_anchor=sent_anchor,
                 )
             )
             if malformed_corrections_used and not tool_calls:
@@ -4460,6 +4471,7 @@ class AntigravityACPClient:
                         image_blocks=replay_image_blocks,
                         replay_image_blocks=replay_image_blocks,
                         thinking_level=requested_thinking_level,
+                        sent_anchor=sent_anchor,
                     )
                     tool_calls, cleaned_text, correction_result, reasoning, _used = (
                         self._extract_with_malformed_recovery(
@@ -4476,6 +4488,7 @@ class AntigravityACPClient:
                             started=started,
                             reasoning=reasoning,
                             dropped_output_acc=dropped_output_est,
+                            sent_anchor=sent_anchor,
                         )
                     )
                     if not _repeats_latest_unchanged_call(request_messages, tool_calls):
@@ -4543,20 +4556,13 @@ class AntigravityACPClient:
                         image_blocks=(),
                         replay_image_blocks=replay_image_blocks,
                         thinking_level=requested_thinking_level,
+                        sent_anchor=sent_anchor,
                     )
                     if correction_result.get("session_rebuilt"):
                         # The rebuild abandoned the session that held every
                         # previously discarded output; those charges are
                         # stale for the surviving session (round-3 review P2).
                         dropped_output_est[0] = 0
-                    elif session_result.get("sent_prompt_text"):
-                        # Same-session correction: carry the SURVIVING
-                        # session's establishing prompt forward so the ledger
-                        # anchor survives the swap of session_result dicts
-                        # (round-4 review P2).
-                        correction_result.setdefault(
-                            "sent_prompt_text", session_result["sent_prompt_text"]
-                        )
                     tool_calls, cleaned_text, session_result, reasoning, _used = (
                         self._extract_with_malformed_recovery(
                             response_text,
@@ -4572,6 +4578,7 @@ class AntigravityACPClient:
                             started=started,
                             reasoning=reasoning,
                             dropped_output_acc=dropped_output_est,
+                            sent_anchor=sent_anchor,
                         )
                     )
                     if _pending_read_tool_call(tool_calls) or _native_completed_read_evidence(
@@ -4649,20 +4656,13 @@ class AntigravityACPClient:
                         image_blocks=(),
                         replay_image_blocks=replay_image_blocks,
                         thinking_level=requested_thinking_level,
+                        sent_anchor=sent_anchor,
                     )
                     if correction_result.get("session_rebuilt"):
                         # The rebuild abandoned the session that held every
                         # previously discarded output; those charges are
                         # stale for the surviving session (round-3 review P2).
                         dropped_output_est[0] = 0
-                    elif session_result.get("sent_prompt_text"):
-                        # Same-session correction: carry the SURVIVING
-                        # session's establishing prompt forward so the ledger
-                        # anchor survives the swap of session_result dicts
-                        # (round-4 review P2).
-                        correction_result.setdefault(
-                            "sent_prompt_text", session_result["sent_prompt_text"]
-                        )
                     tool_calls, cleaned_text, session_result, reasoning, _used = (
                         self._extract_with_malformed_recovery(
                             response_text,
@@ -4678,6 +4678,7 @@ class AntigravityACPClient:
                             started=started,
                             reasoning=reasoning,
                             dropped_output_acc=dropped_output_est,
+                            sent_anchor=sent_anchor,
                         )
                     )
                     if tool_calls:
@@ -4752,7 +4753,7 @@ class AntigravityACPClient:
                 prior_native_tokens
                 if session_continuity
                 else estimate_tokens(
-                    str(session_result.get("sent_prompt_text") or full_prompt_text)
+                    sent_anchor[0] if sent_anchor else full_prompt_text
                 )
             )
             occupancy_est += image_estimate_tokens(
@@ -5553,6 +5554,7 @@ class AntigravityACPClient:
         started: float,
         reasoning: str = "",
         dropped_output_acc: list[int] | None = None,
+        sent_anchor: list[str] | None = None,
     ) -> tuple[list[Any], str, dict[str, Any], str, int]:
         """Extract advertised tool calls, correcting malformed envelopes in-session.
 
@@ -5667,16 +5669,11 @@ class AntigravityACPClient:
                     replay_image_blocks=replay_image_blocks,
                     thinking_level=thinking_level,
                     strict_same_session=True,
+                    sent_anchor=sent_anchor,
                 )
-                if not correction_result.get("sent_prompt_text") and (
-                    _prior_anchor := current_session_result.get("sent_prompt_text")
-                ):
-                    # Strict regeneration resumes the SAME session (it can
-                    # never rebuild), so the establishing prompt carries
-                    # forward; replacing the dict without it would drop the
-                    # anchor onto the fallback and under-price the survivor
-                    # (round-5 review P2).
-                    correction_result["sent_prompt_text"] = _prior_anchor
+                # The ledger anchor lives in the request-wide sent_anchor
+                # holder, not in these dicts, so this dict swap cannot lose
+                # it (round-5 review P2 class, killed architecturally).
                 current_session_result = correction_result
                 continue
             if corrections:
@@ -5706,6 +5703,7 @@ class AntigravityACPClient:
         replay_image_blocks: tuple[dict[str, str], ...] = (),
         thinking_level: str | None = None,
         strict_same_session: bool = False,
+        sent_anchor: list[str] | None = None,
     ) -> tuple[str, str]:
         """Run a prompt with native resume, resume-miss replay, and bounded failover.
 
@@ -5735,6 +5733,7 @@ class AntigravityACPClient:
                 replay_image_blocks=replay_image_blocks,
                 thinking_level=thinking_level,
                 strict_same_session=strict_same_session,
+                sent_anchor=sent_anchor,
             )
         finally:
             self._end_trace_request(trace_token)
@@ -5754,6 +5753,7 @@ class AntigravityACPClient:
         replay_image_blocks: tuple[dict[str, str], ...] = (),
         thinking_level: str | None = None,
         strict_same_session: bool = False,
+        sent_anchor: list[str] | None = None,
     ) -> tuple[str, str]:
         deadline = time.monotonic() + timeout_seconds
         replay_text = full_prompt_text or prompt_text
@@ -5911,19 +5911,23 @@ class AntigravityACPClient:
                         f"instead of the pinned session {next_resume[:12]!r}; refusing "
                         "to trust a response from an unconfirmed session."
                     )
-            if session_result is not None:
-                # The occupancy ledger must price the session that SURVIVED.
-                # sent_prompt_text records the prompt that ESTABLISHED the
-                # surviving session (fresh create or rebuild) — never a later
-                # in-session correction delta, which would collapse the
-                # anchor onto the instruction text (round-4 review P2).
+            if session_result is not None and (
+                resume_miss_replayed or failovers
+            ):
                 # session_rebuilt tells correction loops that every charge
                 # accumulated before this call belonged to an abandoned
                 # session.
-                if resume_miss_replayed or failovers:
-                    session_result["session_rebuilt"] = True
-                if attempt_established_session:
-                    session_result["sent_prompt_text"] = next_text
+                session_result["session_rebuilt"] = True
+            if attempt_established_session and sent_anchor is not None:
+                # The occupancy ledger must price the session that SURVIVED.
+                # sent_anchor holds the prompt that ESTABLISHED the surviving
+                # session (fresh create or rebuild) — never a later in-session
+                # correction delta, which would collapse the anchor onto the
+                # instruction text (round-4 review P2).  It is a request-wide
+                # holder owned by the completion path, not a session_result
+                # dict key: correction and extraction paths swap those dicts,
+                # and a dict-borne anchor was lost twice (round-4/round-5).
+                sent_anchor[:] = [next_text]
             return outcome
 
     def _run_prompt_once(
