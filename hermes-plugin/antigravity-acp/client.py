@@ -5668,6 +5668,15 @@ class AntigravityACPClient:
                     thinking_level=thinking_level,
                     strict_same_session=True,
                 )
+                if not correction_result.get("sent_prompt_text") and (
+                    _prior_anchor := current_session_result.get("sent_prompt_text")
+                ):
+                    # Strict regeneration resumes the SAME session (it can
+                    # never rebuild), so the establishing prompt carries
+                    # forward; replacing the dict without it would drop the
+                    # anchor onto the fallback and under-price the survivor
+                    # (round-5 review P2).
+                    correction_result["sent_prompt_text"] = _prior_anchor
                 current_session_result = correction_result
                 continue
             if corrections:

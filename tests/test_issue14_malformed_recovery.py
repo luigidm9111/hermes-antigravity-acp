@@ -309,6 +309,58 @@ def test_ledger_anchor_follows_rebuilt_session(monkeypatch) -> None:
     )
 
 
+def test_ledger_anchor_survives_strict_regeneration_after_rebuild(monkeypatch) -> None:
+    """Round-5 review P2: a strict malformed regeneration replaces the
+    session_result dict with a fresh one; the establishing prompt of the
+    SURVIVING session (here, a correction-triggered rebuild replay that is
+    strictly larger than the original prompt) must carry across the swap,
+    not collapse onto the original-prompt fallback."""
+    _, client, client_module = _load(monkeypatch)
+    seen: list[tuple[str, str]] = []
+
+    def fake_once(prompt_text, **kwargs):
+        seen.append((prompt_text, str(kwargs.get("resume_session_id") or "")))
+        sr = kwargs["session_result"]
+        if len(seen) == 1:
+            sr.update(
+                session_id="session-a", resumed=False,
+                native_activity={"native_tool_calls": []},
+            )
+            return "I inspected router.py:42 and found a race.", ""
+        if len(seen) == 2:
+            raise RuntimeError("No session with this id")
+        if len(seen) == 3:
+            sr.update(
+                session_id="session-b", resumed=False,
+                native_activity={"native_tool_calls": []},
+            )
+            return _malformed_call(), ""
+        sr.update(
+            session_id="session-b", resumed=True,
+            native_activity={"native_tool_calls": []},
+        )
+        return _valid_call(), ""
+
+    monkeypatch.setattr(client, "_run_prompt_once", fake_once)
+    completion = client.chat.completions.create(
+        model="fake-model-b-high",
+        messages=[dict(_REVIEW_MESSAGE, content=_REVIEW_MESSAGE["content"] + " (case E)")],
+        tools=[_tool_schema("read_file")],
+    )
+    est = client_module.estimate_tokens
+    assert len(seen) == 4
+    assert seen[1][1] == "session-a" and seen[2][1] == "" and seen[3][1] == "session-b"
+    establishing_replay = seen[2][0]
+    assert completion.usage.prompt_tokens == est(establishing_replay), (
+        "strict regeneration dropped the survivor's establishing prompt; "
+        "anchor must carry across the session_result dict swap"
+    )
+    assert (
+        completion.usage.prompt_tokens + completion.usage.completion_tokens
+        == completion.usage.total_tokens
+    )
+
+
 def test_resume_identity_mismatch_is_class_local_not_textual(monkeypatch) -> None:
     """Round-4 review P1: the rebuild trigger is the dedicated exception
     CLASS, never free text — a server error merely naming the phrase must
