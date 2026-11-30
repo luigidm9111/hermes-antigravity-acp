@@ -83,6 +83,7 @@ from .bridge import (
 from .parked.usage_contract import (
     estimate_tokens,
     estimated_completion_usage,
+    image_estimate_tokens,
     nonnegative_usage_number,
     usage_update_valid,
 )
@@ -4639,12 +4640,39 @@ class AntigravityACPClient:
     
             session_id = str(session_result.get("session_id") or "").strip()
             resumed = bool(session_result.get("resumed"))
-            if affinity_key and session_id and resumed:
-                native_tokens = prior_native_tokens + estimate_tokens(prompt_text)
-            else:
-                native_tokens = estimate_tokens(full_prompt_text)
+            # One occupancy ledger (review round 1, P1): the SAME number feeds
+            # the registry (rotation) and completion.usage (Core anchor).
+            # prior_native_tokens ALREADY includes this turn's delta estimate;
+            # adding prompt_text again double-charged every continuation and
+            # inflated the anchor toward premature compaction.  A resumed flag
+            # reported by a later correction attempt must not anchor on the
+            # zero prior of a fresh-replay decision; the full replay text is
+            # the honest lower bound for a session this request established.
+            occupancy_est = (
+                prior_native_tokens
+                if (affinity_key and session_id and resumed and resume_session_id)
+                else estimate_tokens(full_prompt_text)
+            )
+            occupancy_est += image_estimate_tokens(
+                len(image_blocks)
+                if (resume_session_id and delta_messages is not None)
+                else len(replay_image_blocks)
+            )
+            usage_reasoning_est = estimate_tokens(reasoning or "")
+            usage_output_est = (
+                estimate_tokens(cleaned_text)
+                + usage_reasoning_est
+                + sum(
+                    estimate_tokens(str(getattr(getattr(call, "function", None), "name", "") or ""))
+                    + estimate_tokens(str(getattr(getattr(call, "function", None), "arguments", "") or ""))
+                    for call in (tool_calls or [])
+                )
+            )
+            # The native session keeps the FULL generated output (text,
+            # reasoning, tool arguments), not just the surfaced text: charging
+            # only cleaned_text under-counted every later resume.
             native_tokens = min(
-                native_tokens + estimate_tokens(cleaned_text),
+                occupancy_est + usage_output_est,
                 _native_token_limit(model),
             )
             if affinity_key and session_id:
@@ -4696,25 +4724,10 @@ class AntigravityACPClient:
             )
             # Adapter-local usage estimate (usage_contract rule 1): the honest
             # occupancy anchor is what THIS adapter pushed into the native
-            # session (prior native context + this turn's delta, or the full
-            # replay), never the server's per-turn consumption sum.  The
-            # prompt result's breakdown (cachedReadTokens hop-sums) stays
-            # excluded exactly as #102 pinned it.
-            usage_prompt_est = (
-                prior_native_tokens
-                if (affinity_key and session_id and resumed)
-                else estimate_tokens(full_prompt_text)
-            )
-            usage_reasoning_est = estimate_tokens(reasoning or "")
-            usage_output_est = (
-                estimate_tokens(cleaned_text)
-                + usage_reasoning_est
-                + sum(
-                    estimate_tokens(str(getattr(getattr(call, "function", None), "name", "") or ""))
-                    + estimate_tokens(str(getattr(getattr(call, "function", None), "arguments", "") or ""))
-                    for call in (tool_calls or [])
-                )
-            )
+            # session (the occupancy ledger above), never the server's
+            # per-turn consumption sum.  The prompt result's breakdown
+            # (cachedReadTokens hop-sums) stays excluded exactly as #102 pinned.
+            usage_prompt_est = occupancy_est
             completion = SimpleNamespace(
                 antigravity_native_activity=native_activity,
                 antigravity_tool_bridge=tool_bridge_activity,

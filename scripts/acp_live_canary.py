@@ -471,16 +471,21 @@ def _teardown_verdict(exited: list[bool]) -> str:
 
 def _usage_verdict(turns: list[dict[str, Any]]) -> tuple[str, str]:
     """Estimated-usage contract (issue #102 revision): ``completion.usage``
-    carries ONLY the adapter-local estimate.  The ACP ``session/prompt``
-    result usage is a per-turn CONSUMPTION sum over the server's internal
-    model calls, never a verified single-request occupancy reading, so no
-    surfaced usage bucket may equal any server-reported figure — Hermes Core
-    anchors context occupancy (and its premature-compaction decision) on
-    that field.  A surfaced bucket equal to a server reading fails the
-    contract, reproducing the production breach shape.  A surfaced estimate
-    is the designed steady state; a missing usage channel is a regression.
-    When the server never reported usage the contamination channel was not
-    exercised, but the estimate channel is still verified present.
+    carries ONLY the adapter-local estimate.  Two independent provenance
+    signals, not just value comparison:
+
+    1. collision — no surfaced bucket may equal a server-reported figure
+       (Hermes Core anchors context occupancy on that field; reproducing the
+       production breach shape fails the contract);
+    2. marker — only the contract builder stamps ``estimated=True``, so a
+       surfaced usage WITHOUT the marker did not come from the contract,
+       whatever its values say (a transformed or halved server sum passes
+       equality but never passes the marker).
+
+    A surfaced estimate is the designed steady state; a missing usage channel
+    is a regression.  When the server never reported usage the contamination
+    channel was not exercised, but the estimate channel is still verified
+    present and marked.
     """
     if not turns:
         return "no_judged_turns", "fail"
@@ -488,6 +493,8 @@ def _usage_verdict(turns: list[dict[str, Any]]) -> tuple[str, str]:
         return "surfaced_consumption_sum", "fail"
     if not all(t["engine_surfaced_usage"] for t in turns):
         return "usage_channel_missing", "fail"
+    if not all(t.get("estimate_marked") for t in turns):
+        return "usage_provenance_unmarked", "fail"
     if not any(t["server_reported"] for t in turns):
         return "estimated_no_server_report", "pass"
     return "estimated_usage", "pass"
@@ -1588,6 +1595,7 @@ def run_parked(args, module, recorder: FrameRecorder, evidence_dir: Path,
                     "server_reported": raw_usage is not None,
                     "engine_surfaced_usage": usage is not None,
                     "surfaced_matches_server_reading": bool(surfaced & reported),
+                    "estimate_marked": bool(getattr(usage, "estimated", False)),
                     "local_estimate_tokens": local,
                 })
             server_report_status, verdicts["usage_contract"] = _usage_verdict(usage_turns)

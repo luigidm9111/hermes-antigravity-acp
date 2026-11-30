@@ -1036,6 +1036,101 @@ def test_native_activity_survives_prompt_error(monkeypatch) -> None:
     assert result["native_activity"]["native_tool_calls"][0]["tool_call_id"] == "activity-1"
 
 
+def test_continuation_occupancy_ledger_charges_delta_once(monkeypatch) -> None:
+    """Round-1 review P1: the registry and completion.usage share ONE
+    occupancy ledger.  The old code charged the continuation delta twice in
+    the registry (prior_native_tokens already contained it) and retained only
+    the surfaced answer, not the generated reasoning.  The registry value
+    must equal prompt estimate + full output estimate (answer AND reasoning).
+    """
+    _, client, client_module = _load(monkeypatch)
+    est = client_module.estimate_tokens
+
+    first_messages = [{"role": "user", "content": "first request"}]
+    second_messages = [
+        *first_messages,
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "second request"},
+    ]
+
+    def first_run(prompt_text, **kwargs):
+        kwargs["session_result"].update(session_id="ledger-session", resumed=False)
+        return "first answer", ""
+
+    monkeypatch.setattr(client, "_run_prompt", first_run)
+    first = client.chat.completions.create(model="gemini-test", messages=first_messages)
+    assert first.usage.estimated is True
+    registry = client_module.conversation_registry
+    affinity = client_module._conversation_affinity(first_messages, client._acp_cwd)
+    state1 = registry.get(affinity)
+    assert state1 is not None
+    assert state1.native_tokens == first.usage.prompt_tokens + first.usage.completion_tokens
+
+    delta_seen: list[str] = []
+
+    def second_run(prompt_text, **kwargs):
+        delta_seen.append(prompt_text)
+        kwargs["session_result"].update(session_id="ledger-session", resumed=True)
+        return "second answer", "pondering the second request carefully"
+
+    monkeypatch.setattr(client, "_run_prompt", second_run)
+    second = client.chat.completions.create(model="gemini-test", messages=second_messages)
+    assert "Hermes continuation delta" in delta_seen[-1]
+    # The resumed-turn prompt estimate = prior registry occupancy + delta ONCE.
+    assert second.usage.prompt_tokens == state1.native_tokens + est(delta_seen[-1])
+    state2 = registry.get(affinity)
+    assert state2 is not None
+    # No double charge: registry = prompt + FULL output (answer + reasoning).
+    assert state2.native_tokens == second.usage.prompt_tokens + second.usage.completion_tokens
+    assert second.usage.completion_tokens == est(
+        "second answer") + est("pondering the second request carefully")
+
+
+def test_fresh_replay_with_resumed_correction_anchors_on_full_replay(monkeypatch) -> None:
+    """Round-1 review P1: a resumed flag reported by a later correction
+    attempt must not anchor the estimate on the ZERO prior of a fresh-replay
+    decision.  The session was established by this request's full replay, so
+    the full replay text is the occupancy floor (old code published 0 and
+    Core kept a stale anchor)."""
+    _, client, client_module = _load(monkeypatch)
+    est = client_module.estimate_tokens
+
+    def run(prompt_text, **kwargs):
+        # No resume decision was made (fresh replay), yet the final attempt
+        # reports resumed=True — the same-session-correction shape.
+        assert not kwargs["resume_session_id"]
+        kwargs["session_result"].update(session_id="corr-session", resumed=True)
+        return "answer text", ""
+
+    monkeypatch.setattr(client, "_run_prompt", run)
+    reply = client.chat.completions.create(
+        model="gemini-test", messages=[{"role": "user", "content": "one-shot request"}])
+    assert reply.usage.prompt_tokens >= est("one-shot request") > 0
+
+
+def test_image_blocks_are_priced_in_replay_occupancy(monkeypatch) -> None:
+    """Round-1 review P1: a valid anchor makes Core skip its own image-aware
+    rough estimate, so the replay prompt estimate must price image blocks at
+    Core's per-image cost instead of ignoring them."""
+    _, client, client_module = _load(monkeypatch)
+    est = client_module.estimate_tokens
+
+    def run(prompt_text, **kwargs):
+        kwargs["session_result"].update(session_id="img-session", resumed=False)
+        return "described", ""
+
+    monkeypatch.setattr(client, "_run_prompt", run)
+    reply = client.chat.completions.create(
+        model="gemini-test",
+        messages=[{"role": "user", "content": [
+            {"type": "text", "text": "describe this image"},
+            {"type": "image_url",
+             "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}},
+        ]}])
+    assert reply.usage.prompt_tokens >= (
+        est("describe this image") + client_module.image_estimate_tokens(1))
+
+
 def test_session_rotates_proactively_before_native_token_limit(monkeypatch) -> None:
     """When the estimated native session size nears the harness cap, rotate
     to a fresh session with a full replay instead of letting the server die."""

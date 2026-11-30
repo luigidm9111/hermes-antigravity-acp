@@ -26,6 +26,27 @@ sanctioned accounting path (`record_response_usage` → session usage rows), so
 downstream token statistics see ACP turns as ordinary measured rows instead of
 a usage-less blind spot.
 
+Provenance is machine-checkable, not just asserted: the builder stamps
+`estimated=True` on the object it returns, and the live canary fails any judged
+turn whose surfaced usage lacks the marker (`usage_provenance_unmarked`) — a
+transformed or halved server sum can pass value-equality checks but never the
+marker. The prompt side is one occupancy ledger shared with the rotation
+checkpoint: a resumed turn charges the prior registry occupancy plus the
+continuation delta exactly once, a fresh replay (including one whose later
+correction attempt resumes) anchors on the full replay text, image blocks are
+priced at Core's live per-image cost (`agent.image_token_cost`, not base64
+text length) because a valid anchor makes Core skip its own image-aware rough
+estimate, and the registry retains the FULL generated output (text, reasoning,
+tool names and arguments), not just the surfaced answer.
+
+Known interaction: Core's `calibrate_from_usage` observes the prompt figure of
+every response, so for ACP turns it observes this estimate. Because the
+estimate prices images at the table's current value, the calibration residual
+is self-confirming and key-scoped to the adapter's `(model, base_url)`;
+estimator noise is bounded by Core's plausibility gate. This is accepted, not
+accidental: the alternative (no usage at all) is the #102 blind spot this
+revision closes.
+
 The rule is semantic, not numeric: no magnitude gate can make a consumption sum
 safe as an occupancy anchor, and no gate is needed either — the estimate
 builder has no access to wire readings. The decision is hardcoded in both

@@ -38,7 +38,12 @@ from typing import Any, TypeGuard
 
 from ._hermes_seam import get_runtime_session_env
 from .acp_connection import AcpConnection, AcpError
-from .usage_contract import estimate_tokens, estimated_completion_usage, usage_update_valid
+from .usage_contract import (
+    estimate_tokens,
+    estimated_completion_usage,
+    image_estimate_tokens,
+    usage_update_valid,
+)
 from .usage_store import record_in_turn_usage_delta
 from .matcher import (
     TurnView,
@@ -1033,10 +1038,15 @@ class Conversation:
         assert session is not None
         if self.server is not None:
             self.server.clear_completed()
-        # Sent-context estimate for completion.usage (contract rule 1): counts
-        # text blocks only; image blocks are a known, documented under-count.
+        # Sent-context estimate for completion.usage (contract rule 1): text
+        # blocks plus image blocks priced at Core's current per-image cost —
+        # a valid anchor makes Core skip its own image-aware rough estimate,
+        # so under-counting images here would suppress needed compaction.
         self._sent_est += sum(
             estimate_tokens(str(b.get("text") or "")) for b in blocks if isinstance(b, dict)
+        )
+        self._sent_est += image_estimate_tokens(
+            sum(1 for b in blocks if isinstance(b, dict) and b.get("type") == "image")
         )
         self.text, self.reasoning = [], []
         self.occupancy, self.frame_usage = None, None
@@ -1093,6 +1103,16 @@ class Conversation:
             return
         if (call.name, canonical_args(call.arguments)) in self.guard:
             self.guard_refusals += 1
+            # The server GENERATED this call and will see the GUARD_TEXT tool
+            # result: both occupy the native context even though the adapter
+            # never hands the call to Hermes.  Charge them to the turn's
+            # output estimate so later resumes do not under-count.
+            with self.lock:
+                self._gen_output_est += (
+                    estimate_tokens(str(call.name or ""))
+                    + estimate_tokens(canonical_args(call.arguments))
+                    + estimate_tokens(GUARD_TEXT)
+                )
             call.answer(GUARD_TEXT, is_error=True)  # replay guard: never handed to Hermes twice
             if self.guard_refusals >= 2:
                 self.events.put((gen, "guard-loop", None))
@@ -1327,9 +1347,12 @@ class Conversation:
                     if not self.nudged and payload.stop_reason == "end_turn" and degenerate(reply):
                         self.nudged = True
                         logger.info("acp-mcp: degenerate final reply (%d chars); asking once more", len(reply))
-                        # The degenerate reply stays in the server context: charge it
-                        # before the nudge's _start_prompt resets the turn text.
-                        self._gen_output_est += estimate_tokens(reply)
+                        # The degenerate reply AND that attempt's reasoning stay
+                        # in the server context: charge both before the nudge's
+                        # _start_prompt resets the turn text.
+                        self._gen_output_est += (
+                            estimate_tokens(reply) + estimate_tokens("".join(self.reasoning))
+                        )
                         self._start_prompt(gen, [{"type": "text", "text": NUDGE_TEXT.format(reply=reply.strip())}])
                         continue
                     self.guard, self.guard_refusals = set(), 0

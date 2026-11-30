@@ -134,7 +134,9 @@ def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
     ``completion_tokens`` is this turn's generated output (its
     ``reasoning_tokens`` subset reported separately, OpenAI shape).  Cache
     buckets stay absent: the adapter observes no cache accounting, and an
-    absent bucket is honest where a zero would be a claim.
+    absent bucket is honest where a zero would be a claim.  ``estimated=True``
+    marks the provenance for any consumer that can check it; consumers that
+    cannot must treat these rows as estimates, not billing (docs).
     """
     prompt = max(0, int(prompt_tokens))
     completion = max(0, int(completion_tokens))
@@ -143,10 +145,38 @@ def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
         prompt_tokens=prompt,
         completion_tokens=completion,
         total_tokens=prompt + completion,
+        estimated=True,
     )
     if reasoning:
         usage.completion_tokens_details = SimpleNamespace(reasoning_tokens=reasoning)
     return usage
+
+
+# Hermes Core's flat per-image price for rough estimates when nothing has been
+# learned for the model@host (agent/image_token_cost.DEFAULT_IMAGE_TOKEN_COST).
+_DEFAULT_IMAGE_TOKEN_COST = 1500
+
+
+def image_estimate_tokens(count: int) -> int:
+    """Price image/video blocks for the occupancy estimate.
+
+    Text estimators cannot see image payloads, and Hermes Core treats a valid
+    ``prompt_tokens`` anchor as authoritative — bypassing its own rough
+    estimate that does price images.  Under-counting images would therefore
+    suppress needed compaction and poison Core's image-cost calibration with
+    the residual.  Price each block at Core's CURRENT per-image cost (the
+    learned value bound for the running turn, else the flat default) so the
+    adapter estimate and Core's rough estimate stay mutually consistent.
+    """
+    if count <= 0:
+        return 0
+    try:
+        from agent.image_token_cost import current_image_token_cost
+
+        cost = int(current_image_token_cost())
+    except Exception:  # noqa: BLE001 - standalone/test contexts have no Core
+        cost = _DEFAULT_IMAGE_TOKEN_COST
+    return count * max(0, cost)
 
 
 _CJK_RANGES = (

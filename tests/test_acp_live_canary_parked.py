@@ -481,6 +481,7 @@ def test_parked_inflated_usage_never_enters_the_estimate(canary, monkeypatch, tm
     assert summary["usage"]["server_report_status"] == "estimated_usage"
     assert all(t["server_reported"] and t["engine_surfaced_usage"]
                and not t["surfaced_matches_server_reading"]
+               and t["estimate_marked"]
                for t in summary["usage"]["turns"])
     assert summary["usage"]["final_turn_reported"]["total_tokens"] < 10_000
     assert summary["verdicts"]["usage_contract"] == "pass"
@@ -529,6 +530,39 @@ def test_parked_surfaced_usage_fails_contract(canary, monkeypatch, tmp_path):
     assert summary["verdicts"]["usage_contract"] == "fail"
 
 
+def test_parked_unmarked_usage_fails_provenance(canary, monkeypatch, tmp_path):
+    """Round-1 review P2: usage whose values collide with NOTHING but lacks
+    the contract builder's ``estimated`` marker did not come from the
+    contract — the verdict must fail on provenance, not only on value
+    equality (a transformed server sum passes equality, never the marker)."""
+    original_loader = canary.load_client_module
+
+    def spy_loader(repo):
+        module = original_loader(repo)
+        client_mod = importlib.import_module(module.__name__ + ".parked.client")
+        original = client_mod._completion
+
+        def unmarked(result, model):
+            completion = original(result, model)
+            if result.get("text"):
+                completion.usage = __import__("types").SimpleNamespace(
+                    prompt_tokens=12345, completion_tokens=678, total_tokens=13023)
+            return completion
+
+        client_mod._completion = unmarked
+        return module
+
+    monkeypatch.setattr(canary, "load_client_module", spy_loader)
+    code, summary, _, _, _, _ = _run_parked(canary, monkeypatch, tmp_path, "parked_round")
+    assert code == 1 and summary["overall"] == "fail"
+    turns = summary["usage"]["turns"]
+    assert not any(t["surfaced_matches_server_reading"] for t in turns), \
+        "the injected values must NOT collide: only the marker can catch this"
+    assert all(not t["estimate_marked"] for t in turns)
+    assert summary["usage"]["server_report_status"] == "usage_provenance_unmarked"
+    assert summary["verdicts"]["usage_contract"] == "fail"
+
+
 def test_parked_turn1_only_surfaced_fails_contract(canary, monkeypatch, tmp_path):
     """#102 boundary: surfacing on ONE turn is a breach even when the other
     turn behaves (no false PASS from averaging turns)."""
@@ -567,15 +601,22 @@ def test_parked_malformed_usage_never_enters_the_estimate(
 
 
 def test_parked_usage_verdict_decision_table(canary):
-    def turn(reported, surfaced, collides=False):
+    def turn(reported, surfaced, collides=False, marked=True):
         return {"server_reported": reported, "engine_surfaced_usage": surfaced,
-                "surfaced_matches_server_reading": collides}
+                "surfaced_matches_server_reading": collides, "estimate_marked": marked}
     # estimate present, server reported, no collision -> PASS
     assert canary._usage_verdict([turn(True, True)]) == ("estimated_usage", "pass")
     # surfaced bucket equal to a server reading -> FAIL (anchor contamination)
     assert canary._usage_verdict([turn(True, True, True)]) == ("surfaced_consumption_sum", "fail")
     # missing estimate channel -> contract regression FAIL
     assert canary._usage_verdict([turn(True, False)]) == ("usage_channel_missing", "fail")
+    # usage NOT built by the contract builder (no estimated marker): values
+    # may be plausible and collide with nothing — provenance still fails
+    # (a transformed server sum passes equality checks but never the marker)
+    assert canary._usage_verdict([turn(True, True)]) == ("estimated_usage", "pass")
+    assert canary._usage_verdict([turn(True, True, marked=False)]) == ("usage_provenance_unmarked", "fail")
+    assert canary._usage_verdict(
+        [turn(True, True), turn(True, True, marked=False)]) == ("usage_provenance_unmarked", "fail")
     # server never reported: estimate verified, contamination unexercised
     assert canary._usage_verdict([turn(False, True)]) == ("estimated_no_server_report", "pass")
     # degenerate run with no judged turns -> FAIL

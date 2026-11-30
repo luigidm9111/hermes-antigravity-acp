@@ -25,6 +25,63 @@ def _run_turn(conv, messages, reply):
     return messages
 
 
+def test_builder_stamps_the_estimate_provenance_marker(tmp_path):
+    """Canary provenance signal: only the contract builder stamps
+    ``estimated=True``.  A surfaced usage without the marker did not come
+    from the contract, whatever its values say."""
+    from antigravity_acp_mcp.client import _completion
+    from antigravity_acp_mcp.usage_contract import estimated_completion_usage
+    u = estimated_completion_usage(100, 30, 10)
+    assert u.estimated is True
+    conv, _ = make_conv(tmp_path, [[{"text": "hi"}]])
+    try:
+        r = conv.run([SYS, {"role": "user", "content": "q"}], TOOLS, "m")
+        assert _completion(r, "m").usage.estimated is True
+    finally:
+        conv.close()
+
+
+def test_image_estimate_prices_blocks_at_core_image_cost(monkeypatch):
+    """The per-image price comes from Core's live table (learned cost), not
+    a frozen constant; zero blocks are free; blocks scale linearly."""
+    import sys as _sys
+    import types as _types
+
+    from antigravity_acp_mcp import usage_contract as uc
+
+    if "agent" not in _sys.modules:
+        agent_pkg = _types.ModuleType("agent")
+        agent_pkg.__path__ = []  # type: ignore[attr-defined]
+        monkeypatch.setitem(_sys.modules, "agent", agent_pkg)
+    stub = _types.ModuleType("agent.image_token_cost")
+    stub.current_image_token_cost = lambda: 777  # type: ignore[attr-defined]
+    monkeypatch.setitem(_sys.modules, "agent.image_token_cost", stub)
+    assert uc.image_estimate_tokens(0) == 0
+    assert uc.image_estimate_tokens(2) == 1554
+
+
+def test_image_blocks_are_priced_into_the_sent_estimate(tmp_path):
+    """Core treats a valid prompt_tokens anchor as authoritative and skips its
+    own image-aware rough estimate — so image blocks must be priced at Core's
+    per-image cost.  Counting them as base64 text (or not at all) suppresses
+    the compaction signal for multimodal prefixes."""
+    from antigravity_acp_mcp.client import _completion
+    from antigravity_acp_mcp.usage_contract import estimate_tokens, image_estimate_tokens
+    conv, _ = make_conv(tmp_path, [[{"text": "ok"}]])
+    try:
+        r = conv.run(
+            [SYS, {"role": "user", "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image_url",
+                 "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}},
+            ]}],
+            TOOLS, "m")
+        u = _completion(r, "m").usage
+        assert u.prompt_tokens >= estimate_tokens("describe") + image_estimate_tokens(1)
+    finally:
+        conv.close()
+
+
 def test_prompt_result_usage_never_surfaces_as_completion_usage(tmp_path):
     """Even a complete, plausible breakdown may not seed Core's anchor; the
     channel carries only the adapter's own text estimate."""
