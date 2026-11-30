@@ -601,7 +601,14 @@ def test_parked_malformed_usage_never_enters_the_estimate(
 
 
 def test_parked_usage_verdict_decision_table(canary):
-    def turn(reported, surfaced, collides=False, marked: object = True, total=1000, local=100):
+    def turn(
+        reported: bool,
+        surfaced: bool,
+        collides: bool = False,
+        marked: object = True,
+        total: object = 1000,
+        local: object = 100,
+    ) -> dict[str, object]:
         return {"server_reported": reported, "engine_surfaced_usage": surfaced,
                 "surfaced_matches_server_reading": collides, "estimate_marked": marked,
                 "surfaced_total": total if surfaced else None,
@@ -625,6 +632,18 @@ def test_parked_usage_verdict_decision_table(canary):
     # independently observed cannot come from pricing that transcript
     assert canary._usage_verdict(
         [turn(True, True, total=50, local=100)]) == ("estimate_below_observed_transcript", "fail")
+    # round-3 review P2: the floor FAILS CLOSED on shape anomalies — None,
+    # strings, NaN and bools must not silently pass as numeric totals
+    assert canary._usage_verdict(
+        [turn(True, True, total=None)]) == ("surfaced_total_not_numeric", "fail")
+    assert canary._usage_verdict(
+        [turn(True, True, total="50")]) == ("surfaced_total_not_numeric", "fail")
+    assert canary._usage_verdict(
+        [turn(True, True, total=float("nan"))]) == ("surfaced_total_not_numeric", "fail")
+    assert canary._usage_verdict(
+        [turn(True, True, total=True)]) == ("surfaced_total_not_numeric", "fail")
+    assert canary._usage_verdict(
+        [turn(True, True, total=1000, local="100")]) == ("surfaced_total_not_numeric", "fail")
     # server never reported: estimate verified, contamination unexercised
     assert canary._usage_verdict([turn(False, True)]) == ("estimated_no_server_report", "pass")
     # degenerate run with no judged turns -> FAIL

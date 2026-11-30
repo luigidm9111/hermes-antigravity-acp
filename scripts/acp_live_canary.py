@@ -493,6 +493,9 @@ def _usage_verdict(turns: list[dict[str, Any]]) -> tuple[str, str]:
        tools, sent transcript, generated output), so a surfaced total BELOW
        the observed transcript is an estimate no honest builder produced
        (round-2 review P2: a marked but arbitrary value must not pass).
+       Both figures must be plain non-negative ints — None, bools, strings
+       and NaN fail closed as `surfaced_total_not_numeric` (round-3 review
+       P2: the floor must not silently pass a non-numeric total).
     """
     if not turns:
         return "no_judged_turns", "fail"
@@ -502,12 +505,24 @@ def _usage_verdict(turns: list[dict[str, Any]]) -> tuple[str, str]:
         return "usage_channel_missing", "fail"
     if not all(t.get("estimate_marked") is True for t in turns):
         return "usage_provenance_unmarked", "fail"
-    if any(
-        isinstance(t.get("surfaced_total"), (int, float))
-        and t["surfaced_total"] < t["local_estimate_tokens"]
-        for t in turns
-    ):
-        return "estimate_below_observed_transcript", "fail"
+    for t in turns:
+        surfaced = t.get("surfaced_total")
+        local = t.get("local_estimate_tokens")
+        # Fail CLOSED on shape anomalies (round-3 review P2): None, bools,
+        # strings and NaN must not silently pass the floor.  The contract
+        # builder emits plain non-negative ints; anything else means the
+        # surfaced object did not come from a sane estimate pipeline.
+        if (
+            isinstance(surfaced, bool)
+            or not isinstance(surfaced, int)
+            or surfaced < 0
+            or isinstance(local, bool)
+            or not isinstance(local, int)
+            or local < 0
+        ):
+            return "surfaced_total_not_numeric", "fail"
+        if surfaced < local:
+            return "estimate_below_observed_transcript", "fail"
     if not any(t["server_reported"] for t in turns):
         return "estimated_no_server_report", "pass"
     return "estimated_usage", "pass"

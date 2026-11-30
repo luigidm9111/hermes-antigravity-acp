@@ -3521,6 +3521,11 @@ def _resume_session_missing(exc: BaseException) -> bool:
         or "donech for checkpoint" in text
         or "agent executor error" in text
         or "agent execution terminated due to error" in text
+        # Round-3 review P1: session/resume reporting a DIFFERENT session id
+        # means the requested session was not confirmed — treat it exactly
+        # like a missing session (one full replay into a fresh session)
+        # instead of sending the delta into an unconfirmed context.
+        or "resume identity mismatch" in text
     )
 
 
@@ -4427,6 +4432,11 @@ class AntigravityACPClient:
                     remaining = timeout_seconds - (time.monotonic() - started)
                     if remaining <= 0:
                         break
+                    # Every duplicate-correction attempt replays into a FRESH
+                    # session; the previous attempt's session (and any output
+                    # discarded inside it) is abandoned and must not be
+                    # charged to the survivor (round-3 review P2).
+                    dropped_output_est[0] = 0
                     corrected_prompt = (
                         f"{correction_base}\n\n{_DUPLICATE_NO_PROGRESS_CORRECTION} "
                         f"Blocked tool: {blocked_name}. Correction attempt {correction_index + 1}."
@@ -4527,6 +4537,11 @@ class AntigravityACPClient:
                         replay_image_blocks=replay_image_blocks,
                         thinking_level=requested_thinking_level,
                     )
+                    if correction_result.get("session_rebuilt"):
+                        # The rebuild abandoned the session that held every
+                        # previously discarded output; those charges are
+                        # stale for the surviving session (round-3 review P2).
+                        dropped_output_est[0] = 0
                     tool_calls, cleaned_text, session_result, reasoning, _used = (
                         self._extract_with_malformed_recovery(
                             response_text,
@@ -4620,6 +4635,11 @@ class AntigravityACPClient:
                         replay_image_blocks=replay_image_blocks,
                         thinking_level=requested_thinking_level,
                     )
+                    if correction_result.get("session_rebuilt"):
+                        # The rebuild abandoned the session that held every
+                        # previously discarded output; those charges are
+                        # stale for the surviving session (round-3 review P2).
+                        dropped_output_est[0] = 0
                     tool_calls, cleaned_text, session_result, reasoning, _used = (
                         self._extract_with_malformed_recovery(
                             response_text,
@@ -4708,7 +4728,9 @@ class AntigravityACPClient:
             occupancy_est = (
                 prior_native_tokens
                 if session_continuity
-                else estimate_tokens(full_prompt_text)
+                else estimate_tokens(
+                    str(session_result.get("sent_prompt_text") or full_prompt_text)
+                )
             )
             occupancy_est += image_estimate_tokens(
                 len(image_blocks)
@@ -5377,22 +5399,31 @@ class AntigravityACPClient:
                 session = request("session/resume", resume_params) or {}
                 session = dict(session)
                 reported_session_id = str(session.get("sessionId") or "").strip()
-                if (
-                    strict_same_session
-                    and reported_session_id
-                    and reported_session_id != resume_session_id
-                ):
-                    # P1 round 3: a resume response naming a different session
-                    # must never reach session/prompt. A response that legally
-                    # omits sessionId (the shape the official server returns
-                    # and the repo's fake servers emit) is not a mismatch; it
-                    # is accepted via the pinned id below.
+                if reported_session_id and reported_session_id != resume_session_id:
+                    # A resume response naming a DIFFERENT session must never
+                    # reach session/prompt: the delta would be sent into a
+                    # context this adapter never occupied (round-3 review P1).
+                    # A response that legally omits sessionId (the shape the
+                    # official server returns and the repo's fake servers
+                    # emit) is not a mismatch; it is accepted via the pinned
+                    # id below.
+                    if strict_same_session:
+                        raise RuntimeError(
+                            "Antigravity ACP strict same-session recovery refused: "
+                            f"session/resume reported session "
+                            f"{reported_session_id[:12]!r} instead of the pinned "
+                            f"{resume_session_id[:12]!r}; refusing to send "
+                            "session/prompt to an unconfirmed session."
+                        )
+                    # Ordinary resume: classify as a resume miss so the
+                    # bounded transport machinery rebuilds with ONE full
+                    # replay into a fresh session instead of continuing in an
+                    # unconfirmed one.
                     raise RuntimeError(
-                        "Antigravity ACP strict same-session recovery refused: "
-                        f"session/resume reported session "
-                        f"{reported_session_id[:12]!r} instead of the pinned "
-                        f"{resume_session_id[:12]!r}; refusing to send "
-                        "session/prompt to an unconfirmed session."
+                        "Antigravity ACP resume refused: session/resume reported "
+                        f"session {reported_session_id[:12]!r} instead of the "
+                        f"requested {resume_session_id[:12]!r}; the requested "
+                        "session is unavailable (resume identity mismatch)."
                     )
                 session.setdefault("sessionId", resume_session_id)
                 session["_hermes_resumed"] = True
@@ -5839,6 +5870,15 @@ class AntigravityACPClient:
                         f"instead of the pinned session {next_resume[:12]!r}; refusing "
                         "to trust a response from an unconfirmed session."
                     )
+            if session_result is not None:
+                # The occupancy ledger must price the session that SURVIVED:
+                # a resume-miss/failover rebuild abandoned every context the
+                # earlier attempts (and their discarded correction outputs)
+                # occupied, and the prompt actually sent may differ from the
+                # caller's original full_prompt_text (round-3 review P2).
+                if resume_miss_replayed or failovers:
+                    session_result["session_rebuilt"] = True
+                session_result["sent_prompt_text"] = next_text
             return outcome
 
     def _run_prompt_once(

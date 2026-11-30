@@ -102,8 +102,10 @@ def transcript_tokens(messages: list[dict[str, Any]]) -> int:
 
     Used for prompt-sizing bookkeeping (``ACPConversationState.native_tokens``
     resume deltas) and as the informational ``local_estimate_tokens`` reading
-    in the live canary report.  It is no longer a gate yardstick: the
-    magnitude gates that consumed it were retired with issue #102.
+    in the live canary report — where the canary floor check additionally
+    uses it as an INDEPENDENT yardstick: a surfaced estimate below the
+    transcript the canary itself observed cannot have priced that transcript.
+    (The magnitude gates that consumed it were retired with issue #102.)
     """
     total = 0
     for msg in messages:

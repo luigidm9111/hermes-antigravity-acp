@@ -292,18 +292,25 @@ an endurance test:
   Any surfaced bucket equal to a server-reported figure →
   `surfaced_consumption_sum` FAIL (production breach shape, checked first).
   Missing usage channel → `usage_channel_missing` FAIL. Marker not strictly
-  `estimated=True` → `usage_provenance_unmarked` FAIL (a hand-built or
-  transformed reading cannot carry the contract builder's stamp). Surfaced
-  total below the transcript the canary independently estimated for that turn
-  → `estimate_below_observed_transcript` FAIL (a marked but arbitrary value
-  cannot price less than the text it must have covered). All signals clean →
-  `estimated_usage` PASS. Server never reported usage → the contamination
-  channel was not exercised (`estimated_no_server_report`), noted in the
-  summary.
+  `estimated=True` → `usage_provenance_unmarked` FAIL. The marker is a stamp
+  CONVENTION (a boolean any hand-built object could set), not proof by
+  itself: what makes it meaningful is the AST shape gate (only the contract
+  module may construct usage-shaped objects in the plugin tree) plus the
+  floor below — together they make a forged marker price an arbitrary value
+  that fails. Non-numeric or negative totals → `surfaced_total_not_numeric`
+  FAIL (fail closed). Surfaced total below the transcript the canary
+  independently estimated for that turn → `estimate_below_observed_transcript`
+  FAIL (a marked but arbitrary value cannot price less than the text it must
+  have covered). All signals clean → `estimated_usage` PASS. Server never
+  reported usage → the contamination channel was not exercised
+  (`estimated_no_server_report`), noted in the summary.
 - NOT covered by the canary (CI-only or unverified): long multi-hour
   endurance, real Core-side compaction decisions in the canary process, and
   anchor lifecycle across restarts. Treat those as NOT RUN unless separately
-  executed.
+  executed. The judged-turn set is the final tool-round completion plus the
+  follow-up turn (paired by prompt id when the server reports ids); earlier
+  tool rounds of the same request are not individually judged in CI — the
+  AST shape gate and the ledger unit tests cover their construction.
 
 ## Downstream ownership
 

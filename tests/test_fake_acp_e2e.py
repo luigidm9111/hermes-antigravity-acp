@@ -670,9 +670,13 @@ def test_resumed_session_with_legacy_checkpoint_without_server_model_fails_expli
         raise AssertionError("resumed session with unknown model was not rejected")
 
 
-def test_resumed_session_with_mismatched_session_id_without_server_model_fails_explicitly(
+def test_ordinary_resume_with_mismatched_session_id_rebuilds_with_full_replay(
     monkeypatch, tmp_path
 ) -> None:
+    """Round-3 review P1: when session/resume names a DIFFERENT session on an
+    ordinary (non-strict) continuation, the delta must never be sent into that
+    unconfirmed context. The transport classifies the mismatch as a resume
+    miss and rebuilds with ONE full replay into a fresh session."""
     active_model = "fake-model-b-high"
     script, log_path = _write_fake_server(
         tmp_path,
@@ -701,17 +705,33 @@ def test_resumed_session_with_mismatched_session_id_without_server_model_fails_e
         args=[str(script), str(log_path)],
         cwd=str(tmp_path),
     )
-    try:
-        client.chat.completions.create(
-            model="fake-model-a",
-            messages=resumed_messages,
-            tools=tools,
-        )
-    except RuntimeError as exc:
-        assert "cannot determine the active model" in str(exc)
-        assert "refusing to claim" in str(exc)
-    else:
-        raise AssertionError("resumed session with mismatched state was not rejected")
+    completion = client.chat.completions.create(
+        model="fake-model-a",
+        messages=resumed_messages,
+        tools=tools,
+    )
+    assert completion.model == active_model
+
+    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert sum(1 for row in rows if row["method"] == "session/resume") == 1
+    prompts = [row for row in rows if row["method"] == "session/prompt"]
+    # The unconfirmed session never receives a prompt...
+    assert all(
+        (row["params"] or {}).get("sessionId") != "session-mismatch" for row in prompts
+    ), "delta was sent into a session the adapter never occupied"
+    # ...and the prompt that WAS sent is a full replay (it carries the first
+    # turn), not the continuation delta.
+    prompt_text = next(
+        (
+            part.get("text") or ""
+            for part in ((prompts[-1]["params"] or {}).get("prompt") or [])
+            if isinstance(part.get("text"), str)
+        ),
+        "",
+    )
+    assert "inspect" in prompt_text
+    # Two fresh sessions: the original plus the resume-miss rebuild.
+    assert sum(1 for row in rows if row["method"] == "session/new") == 2
 
 
 def test_unoffered_model_without_reported_default_fails_explicitly(

@@ -242,6 +242,40 @@ def test_duplicate_regeneration_rejects_blocked_tool(monkeypatch):
     assert len(turns) == 3
 
 
+def test_rebuilt_correction_session_discards_stale_dropped_charges(monkeypatch) -> None:
+    """Round-3 review P2: when a correction call rebuilds the session (resume
+    miss / failover / resume identity mismatch), outputs discarded in the
+    ABANDONED session must not be charged to the survivor."""
+    _, client, client_module = _load(monkeypatch)
+    responses = [
+        "I inspected router.py:42 and found a race.",  # ungrounded -> gate
+        _valid_call(),  # correction turn (rebuilds the session)
+    ]
+    state = {"n": 0}
+
+    def fake_run_prompt(prompt_text, **kwargs):
+        state["n"] += 1
+        kwargs["session_result"].update(
+            session_id=f"session-{state['n']}",
+            resumed=bool(kwargs["resume_session_id"]),
+            native_activity={"native_tool_calls": []},
+        )
+        if state["n"] == 2:
+            kwargs["session_result"]["session_rebuilt"] = True
+        return responses[state["n"] - 1], ""
+
+    monkeypatch.setattr(client, "_run_prompt", fake_run_prompt)
+    completion = _create(client)
+    est = client_module.estimate_tokens
+    final_call = est("read_file") + est(json.dumps({"path": "router.py"}))
+    # The ungrounded reply and the correction instruction lived in the
+    # ABANDONED session: only the survivor's own output is charged.
+    assert abs(completion.usage.completion_tokens - final_call) <= 2, (
+        f"completion_tokens={completion.usage.completion_tokens}, "
+        f"expected~={final_call} (stale pre-rebuild charges leaked)"
+    )
+
+
 def test_correction_discarded_outputs_are_charged_to_usage_ledger(monkeypatch) -> None:
     """Round-2 review P2: the ungrounded reply, the malformed envelope and
     both correction instructions stay in the SAME native session; the usage
