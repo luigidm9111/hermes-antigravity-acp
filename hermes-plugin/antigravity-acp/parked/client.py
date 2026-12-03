@@ -20,8 +20,18 @@ from .conversation import (
 
 ACP_MARKER_BASE_URL = "acp://antigravity-mcp"
 THINKING_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL"  # low|medium|high|xhigh; overrides reasoning_effort
+MAX_FAILOVERS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS"  # issue #116; 0..2 (Conversation clamps), default 1
 _EFFORT_TO_THINKING = {"none": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high",
                        "xhigh": "xhigh", "max": "xhigh", "ultra": "xhigh"}
+
+
+def max_failovers() -> int:
+    """Bounded in-turn mux-lane failovers per turn (issue #116); default 1."""
+    raw = os.environ.get(MAX_FAILOVERS_ENV, "").strip()
+    try:
+        return int(raw) if raw else 1
+    except ValueError:
+        return 1
 
 
 def thinking_level(reasoning_effort: Any) -> str | None:
@@ -52,9 +62,22 @@ def _default_command() -> tuple[str, list[str]]:
     return (_configured_command() or _default_official_command()), []
 
 
+def _mux_model_env_value(model: str | None) -> str:
+    value = str(model or "").strip()
+    if not value or value in ("antigravity-acp", "antigravity-acp-mcp"):
+        return ""
+    return value
+
+
 def _spawn_factory(command: str, args: list[str]):
-    def spawn(key: str, cwd: str) -> AcpConnection:
-        conn = AcpConnection(command, args, cwd, mux_env={"ACP_MUX_AFFINITY": key} if key else None)
+    def spawn(key: str, cwd: str, model: str | None = None) -> AcpConnection:
+        mux_env: dict[str, str] = {}
+        if key:
+            mux_env["ACP_MUX_AFFINITY"] = key
+        norm_model = _mux_model_env_value(model)
+        if norm_model:
+            mux_env["ACP_MUX_MODEL"] = norm_model
+        conn = AcpConnection(command, args, cwd, mux_env=mux_env or None)
         try:
             conn.start()
             conn.initialize()
@@ -74,7 +97,7 @@ def _registry(command: str, args: list[str]) -> Registry:
     with _registries_lock:
         reg = _registries.get(key)
         if reg is None:
-            reg = _registries[key] = Registry(_spawn_factory(command, args))
+            reg = _registries[key] = Registry(_spawn_factory(command, args), max_failovers=max_failovers())
         return reg
 
 
@@ -97,11 +120,12 @@ def _completion(result: dict, model: str) -> SimpleNamespace:
                               reasoning_details=None)
     completion = SimpleNamespace(
         choices=[SimpleNamespace(message=message, finish_reason=result["finish_reason"])],
-        # Issue #102: completion.usage is ALWAYS None. The prompt-result breakdown is a
-        # per-turn consumption sum, never a verified single-request occupancy reading, and
-        # Core treats prompt_tokens as its occupancy anchor; None lets Hermes' own estimate
-        # stand (docs/acp-usage-telemetry.md).
-        usage=None, model=model)
+        # Adapter-local CJK-aware token estimate built by the shared contract
+        # (parked/usage_contract.py rule 1). Server-reported readings — the
+        # prompt-result consumption sum and usage_update frames (#102) — never
+        # enter this channel; Core's occupancy anchor and accounting consume
+        # only this adapter's own text estimate (docs/acp-usage-telemetry.md).
+        usage=result.get("usage"), model=model)
     # One honest observation channel (never billing): the latest usage_update frame readings, explicitly
     # labelled semantically-unverified per docs/acp-usage-telemetry.md — NOT a verified occupancy claim.
     obs = result.get("usage_observation")

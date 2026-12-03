@@ -206,7 +206,9 @@ def test_silence_after_resume_also_times_out(tmp_path):
 
 
 def test_real_429_line_raises_rate_limited_fast(tmp_path):
-    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}]])
+    # max_failovers=0 pins the surfacing contract (issue #116); the bounded
+    # in-turn failover path is pinned in test_c_issue116_quota_failover.py.
+    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}]], max_failovers=0)
     try:
         t = time.monotonic()
         with pytest.raises(RateLimited) as info:
@@ -241,7 +243,7 @@ def test_startup_info_plan_line_does_not_kill_a_normal_turn(tmp_path):
 
 
 def test_startup_info_line_does_not_mask_a_real_429(tmp_path):
-    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}]],
+    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}]], max_failovers=0,
                         behaviour_extra={"startup_stderr": [INFO_PLAN_LINE]})
     try:
         t = time.monotonic()
@@ -291,7 +293,7 @@ def test_error_record_with_info_shaped_middle_chunk_still_fast_fails(tmp_path):
     assert ERROR_LONG_MID_INFO[4096:].startswith(_INFOISH)  # boundary lands as designed
     assert ERROR_LONG_MID_INFO.index("Error 429") >= 2 * 4096  # signature in chunk 3
     conv, _ = make_conv(tmp_path, [[{"stderr": ERROR_LONG_MID_INFO},
-                                    {"silent": 3}, {"text": "LATE"}]])
+                                    {"silent": 3}, {"text": "LATE"}]], max_failovers=0)
     try:
         t = time.monotonic()
         with pytest.raises(RateLimited):
@@ -319,7 +321,7 @@ def test_error_record_with_info_shaped_chunk2_carrying_its_own_signature_fast_fa
     assert 4096 <= idx < 2 * 4096                  # signature inside chunk 2
     assert ERROR_LONG_SIG_IN_CHUNK2[4096:].startswith(_INFOISH)
     conv, _ = make_conv(tmp_path, [[{"stderr": ERROR_LONG_SIG_IN_CHUNK2},
-                                    {"silent": 3}, {"text": "LATE"}]])
+                                    {"silent": 3}, {"text": "LATE"}]], max_failovers=0)
     try:
         t = time.monotonic()
         with pytest.raises(RateLimited):
@@ -361,7 +363,12 @@ def test_cancel_before_run_starts(tmp_path):
 
 
 def test_rate_limit_is_not_sticky_next_request_uses_a_fresh_child(tmp_path):
-    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}], [{"text": "back"}]])
+    # max_failovers=0 isolates the drop-and-reattach contract (issue #116):
+    # the rate-limited child is retired and the NEXT request spawns a fresh
+    # one.  The in-turn failover that consumes this behaviour is pinned in
+    # test_c_issue116_quota_failover.py.
+    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}],
+                                   [{"text": "back"}]], max_failovers=0)
     try:
         with pytest.raises(RateLimited):
             conv.run([SYS, U1], TOOLS, "m")
@@ -877,6 +884,71 @@ def test_degenerate_nudge_clears_completed_cache_before_reissue(tmp_path):
         assert [e["text"] for e in ev if e["ev"] == "answer"] == ["BEFORE-NUDGE", "AFTER-NUDGE"]
     finally:
         conv.close()
+
+
+def test_resume_held_tool_result_images_are_priced_exactly_once(tmp_path):
+    """Round-2 review P1 (round-3 P3 hardening): resume_held answers handed
+    calls directly (no ``_start_prompt`` on that branch), so tool-result
+    images must be priced at that point — and priced EXACTLY ONCE.  Two-run
+    differencing (identical scenario with / without the image part) isolates
+    the image cost from the round's prompt text, so a double charge cannot
+    hide behind a ``>=``."""
+    from antigravity_acp_mcp.conversation import tool_answer
+    from antigravity_acp_mcp.usage_contract import estimate_tokens, image_estimate_tokens
+
+    image_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
+
+    def run_round(dir_name: str, with_image: bool) -> int:
+        base = tmp_path / dir_name
+        base.mkdir()
+        conv, _log = _make_m3_conv(base, [[
+            {"call": {"name": "fetch", "arguments": {"k": "r1"}}, "retry_on_error": False},
+            {"call": {"name": "fetch", "arguments": {"k": "r2"}}, "retry_on_error": True},
+            {"call": {"name": "fetch", "arguments": {"k": "r1"}}},
+            {"echo_last": True},
+        ]])
+        try:
+            msgs = [SYS, U1]
+            r1 = conv.run(msgs, TOOLS, "m")
+            assert [c.arguments for c in r1["tool_calls"]] == [{"k": "r1"}]
+            _inject_drop_on_sends(conv.server, {1, 2})
+            content: object = "frame"
+            if with_image:
+                content = [
+                    {"type": "text", "text": "frame"},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ]
+            tool_row = {
+                "role": "tool",
+                "tool_call_id": r1["tool_calls"][0].id,
+                "content": content,
+            }
+            before = conv._sent_est
+            msgs += [asst(r1["tool_calls"]), tool_row]
+            conv.run(msgs, TOOLS, "m")
+            return conv._sent_est - before
+        finally:
+            conv.close()
+
+    with_image = run_round("with_image", True)
+    text_only = run_round("text_only", False)
+    # The image part also contributes its [image] placeholder text (charged
+    # via the answer text); the IMAGE cost itself must appear EXACTLY ONCE.
+    img_text, img_parts = tool_answer([
+        {"type": "text", "text": "frame"},
+        {"type": "image_url", "image_url": {"url": image_url}},
+    ])
+    txt_text, _ = tool_answer("frame")
+    expected = (
+        estimate_tokens(img_text)
+        + image_estimate_tokens(len(img_parts))
+        - estimate_tokens(txt_text)
+    )
+    assert with_image - text_only == expected, (
+        "resume_held must price a handed tool-result image exactly once: "
+        f"with_image delta={with_image}, text-only delta={text_only}, "
+        f"expected diff={expected}"
+    )
 
 
 def test_resume_held_clears_prior_round_cache_while_preserving_handed_round(tmp_path):

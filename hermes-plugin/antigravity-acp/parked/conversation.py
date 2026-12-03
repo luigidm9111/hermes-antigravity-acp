@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import json
 import logging
 import queue
@@ -37,8 +38,14 @@ from dataclasses import replace
 from typing import Any, TypeGuard
 
 from ._hermes_seam import get_runtime_session_env
-from .acp_connection import AcpConnection, AcpError
-from .usage_contract import usage_update_valid
+from ._upstream import _AUTH_RE, _RATE_LIMIT_RE
+from .acp_connection import AcpConnection, AcpError, AcpProcessExit
+from .usage_contract import (
+    estimate_tokens,
+    estimated_completion_usage,
+    image_estimate_tokens,
+    usage_update_valid,
+)
 from .usage_store import record_in_turn_usage_delta
 from .matcher import (
     TurnView,
@@ -109,16 +116,18 @@ def degenerate(text: str) -> bool:
     return bool(stripped) and len(stripped) <= 8 and all(unicodedata.category(c).startswith("P") for c in stripped)
 
 
-# ---- usage semantics (issue #102 contract; docs/acp-usage-telemetry.md) ------------------------------------
+# ---- usage semantics (shared contract; docs/acp-usage-telemetry.md) -----------------------------------------
 # ACP ``usage_update`` frames carry per-model-call consumption DELTA observations (``used``/``size``) whose
 # server semantics are NOT verified — the canonical doc is explicit that ``used`` is not cumulative context
 # occupancy and never billing. Reporting them as ``prompt_tokens`` makes every Hermes reader integrate
 # frame snapshots as consumption (issue #6 class; #194 chain audit: 25.39M "tokens" that were a frame
 # integral), so they are exposed ONLY as an explicitly unverified observation channel.
-# ``completion.usage`` is ALWAYS None: the ``session/prompt`` result breakdown is a per-turn consumption
-# sum, never a verified single-request occupancy reading, and Core treats prompt_tokens as its occupancy
-# anchor. Core's local-estimate fallback governs compression. The magnitude gates that used to police the
-# breakdown (8x growth #87, window cap #99) and their baselines/limit tracking were retired with #102.
+# ``completion.usage`` carries ONLY this adapter's own CJK-aware text estimate (built through
+# ``usage_contract.estimated_completion_usage``); NO server-reported reading — neither ``usage_update``
+# frames nor the ``session/prompt`` result breakdown (a per-turn consumption sum; #102) — may ever enter it.
+# The magnitude gates that used to police the breakdown (8x growth #87, window cap #99) and their
+# baselines/limit tracking were retired with #102 and stay retired: the estimate needs no gate because it
+# is derived from text this adapter observed, bounded by what it sent.
 _CONTEXT_OBSERVATION_SOURCE = "acp.session/update:usage_update"
 _USAGE_OBSERVATION_SEMANTICS = ("usage_update.used is per-model-call consumption delta, not billing usage "
                                 "and not verified cumulative context occupancy; size is the context window")
@@ -140,7 +149,16 @@ class CancelledByUser(ProviderError):
 
 
 class RateLimited(ProviderError):
-    """agy's harness reported a 429 / RESOURCE_EXHAUSTED; not retried on another account."""
+    """agy's harness reported a 429 / RESOURCE_EXHAUSTED on the bound mux lane.
+
+    Issue #116: ``run()`` may spend its bounded failover budget retrying this
+    on a freshly spawned mux (healthy lane); every other failure class
+    surfaces unchanged.
+    """
+
+
+class ModelUnsupported(ProviderError):
+    """The bound mux lane rejected the requested model as unsupported/unavailable."""
 
 
 class StepTimeout(ProviderError):
@@ -177,6 +195,67 @@ def _normalize_schema_types(node: Any) -> Any:
     if isinstance(node, list):
         return [_normalize_schema_types(item) for item in node]
     return node
+
+
+_MODEL_UNSUPPORTED_RE = re.compile(
+    r"(?:"
+    r"\b(?:unsupported|unknown|unavailable|disallowed)[_ -]+model\b"
+    r"|\bmodel(?:[_ -]+(?:id|name))?(?:\s+['\"`]?[A-Za-z0-9._:-]+['\"`]?)?\s+(?:is\s+)?"
+    r"(?:not\s+(?:supported|available|found|offered|allowed|enabled|accessible)"
+    r"|unsupported|unavailable|unknown|does\s+not\s+exist)\b"
+    r"|\b(?:does not|doesn't)\s+(?:support|offer)\s+(?:requested\s+)?model\b"
+    r"|\bmodel[_ -](?:not[_ -]found|unavailable|unsupported)\b"
+    r"|\bprovider\s+model-unsupported\s+failure\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _mux_model_env_value(model: str | None) -> str:
+    value = str(model or "").strip()
+    if not value or value in ("antigravity-acp", "antigravity-acp-mcp"):
+        return ""
+    return value
+
+
+# Contract with the account mux's in-band provider-error guard: when automatic
+# replay is unsafe (native tool activity already happened in the turn or the
+# official server's own reconnect failed), the synthetic JSON-RPC error carries
+# this marker and deliberately NO retryable quota signature.  The lane is still
+# quarantined in the mux's account health state, so the warm child must be
+# dropped (issue #116), but the turn must never be replayed in-turn.
+_REPLAY_SUPPRESSED = "automatic replay is suppressed"
+
+
+def _provider_failure_class(payload: BaseException) -> str | None:
+    """Fixed provider-failure class of a failed prompt, or None (issue #116).
+
+    ``AcpProcessExit`` carries the capture-time, severity-gated class the
+    connection reader computed; its message is the no-echo diagnostic whose
+    line/byte counts must never be string-matched (the Replay engine's
+    historical 401/403/429-bytes class).  JSON-RPC errors carry the
+    server/mux-authored ``rpc_message`` — the same structured surface the mux
+    itself classifies and the Replay engine's failover predicate consumes;
+    arbitrary exception text is never scanned.
+    """
+    if isinstance(payload, AcpProcessExit):
+        if payload.retry_class == "rate-limit":
+            return "quota"
+        if payload.retry_class == "authentication":
+            return "auth"
+        return None
+    text = getattr(payload, "rpc_message", None)
+    if not isinstance(text, str):
+        return None
+    if _REPLAY_SUPPRESSED in text:
+        return "replay-suppressed"
+    if _RATE_LIMIT_RE.search(text):
+        return "quota"
+    if _AUTH_RE.search(text):
+        return "auth"
+    if _MODEL_UNSUPPORTED_RE.search(text):
+        return "model-unsupported"
+    return None
 
 
 def mcp_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -725,19 +804,36 @@ def _inflight_view(messages: list[dict[str, Any]]) -> TurnView:
 
 
 class Conversation:
-    def __init__(self, key: str, spawn: Callable[[str, str], AcpConnection], *, stateless: bool = False,
+    def __init__(self, key: str, spawn: Callable[..., AcpConnection], *, stateless: bool = False,
                  step_deadline: float = STEP_DEADLINE_SECONDS, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
                  terminal_tools: frozenset[str] = frozenset(),
                  collect_window: float = COLLECT_WINDOW_SECONDS,
+                 max_failovers: int = 1, failover_deadline: float | None = None,
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
                  fence: str | None = None):
         self.key = key
-        self._spawn = spawn  # (key, cwd) -> started + initialized AcpConnection
+        self._spawn = spawn  # (key, cwd[, model=...]) -> started + initialized AcpConnection
+        try:
+            sig = inspect.signature(spawn)
+            self._spawn_accepts_model = (
+                "model" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            self._spawn_accepts_model = False
+        self._conn_model = ""
         self.stateless = stateless
         self.step_deadline = step_deadline
         self.call_deadline = call_deadline
         self.terminal_tools = frozenset(terminal_tools)
         self.collect_window = max(0.0, float(collect_window))
+        # Issue #116 bounded in-turn account failover (see run()).  The cap is
+        # a hard contract: a mux pool is small and every failover is a full
+        # replay (fresh spawn, prompt-cache miss, re-armed duplicate-tool guard).
+        # ``failover_deadline`` bounds the TOTAL wall time of one run() across
+        # all attempts; it defaults to one step budget per attempt.
+        self.max_failovers = max(0, min(int(max_failovers), 2))
+        self.failover_deadline = failover_deadline
         # Only a directory this conversation created is deleted on close; a caller's cwd (or initial_conn's) is not.
         # close() deletes the cwd only if this conversation created it, or the caller hands ownership over
         # (owns_cwd=True, e.g. a pool's pre-warmed temp dir); a caller's own workspace is never deleted.
@@ -769,6 +865,12 @@ class Conversation:
         self.owner_token: threading.Event | None = None
         self.text: list[str] = []
         self.reasoning: list[str] = []
+        # Adapter-local usage estimate (usage_contract rule 1): estimated tokens of
+        # text sent INTO the current native session, and estimated tokens the server
+        # has GENERATED in it.  Never server-reported readings; reset on _retire
+        # because a new generation starts with an empty server context.
+        self._sent_est = 0
+        self._gen_output_est = 0
         self.occupancy: dict[str, int | float] | None = None  # usage_update used/size: occupancy reading, never billing
         self.frame_usage: dict[str, int] | None = None  # usage_update token fields: telemetry only
         self.images = _Images()  # image numbering of the current ACP session
@@ -783,9 +885,36 @@ class Conversation:
 
     def run(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, model: str | None,
             token: threading.Event | None = None, thinking: str | None = None) -> dict:
-        """Serve one create. Returns {"text", "reasoning", "tool_calls": [ParkedCall], "finish_reason"}."""
-        started = self.begin(messages, tools, model, token, thinking)
-        return started if "guest" in started else self.finish(started)
+        """Serve one create. Returns {"text", "reasoning", "tool_calls": [ParkedCall], "finish_reason"}.
+
+        Issue #116: a retryable ``RateLimited`` means the mux already quarantined
+        the lane this conversation's child was bound to; the retired session and
+        the dropped connection make the next ``begin`` a full ``render_replay``
+        on a freshly spawned mux (healthy lane), carrying
+        ``<ACTIVE_REQUEST_PROGRESS>`` and the duplicate-tool guard.  That
+        failover is bounded by ``max_failovers`` and ONE shared deadline across
+        all attempts.  Every other outcome — replay-suppressed (native tool
+        activity), user cancellation, step/parked-call timeouts, open failures
+        (e.g. every lane quarantined), exhausted budget or deadline — surfaces
+        to Hermes unchanged.
+        """
+        retries = self.max_failovers
+        deadline = time.monotonic() + (
+            self.step_deadline * (1 + self.max_failovers)
+            if self.failover_deadline is None else self.failover_deadline
+        )
+        while True:
+            try:
+                started = self.begin(messages, tools, model, token, thinking)
+                return started if "guest" in started else self.finish(started)
+            except (RateLimited, ModelUnsupported) as exc:
+                if (retries <= 0 or time.monotonic() > deadline
+                        or (token is not None and token.is_set())):
+                    raise
+                retries -= 1
+                reason = "model-unsupported" if isinstance(exc, ModelUnsupported) else "rate-limited"
+                logger.warning("acp-mcp: %s on the bound mux lane; failing over to a "
+                               "fresh mux (%d failover(s) left)", reason, retries)
 
     def begin(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, model: str | None,
               token: threading.Event | None = None, thinking: str | None = None,
@@ -850,7 +979,18 @@ class Conversation:
                 if self.server is not None:
                     self.server.clear_completed(preserve_parked=True)
                 for call in self.handed:
-                    call.answer(*tool_answer(decision.tool_results.get(call.id, ""), self._seen_sys_msgs))
+                    answer_text, answer_images = tool_answer(
+                        decision.tool_results.get(call.id, ""), self._seen_sys_msgs
+                    )
+                    # The tool result (text AND images) enters the server
+                    # context here; _start_prompt is not called on this
+                    # branch, so images must be priced at this point too
+                    # (round-2 review P1).
+                    self._sent_est += (
+                        estimate_tokens(answer_text)
+                        + image_estimate_tokens(len(answer_images or ()))
+                    )
+                    call.answer(answer_text, answer_images)
                 self.handed = []
                 self.last_activity = time.monotonic()
                 self.text, self.reasoning = [], []
@@ -990,18 +1130,27 @@ class Conversation:
 
     # ---- session lifecycle -----------------------------------------------------------------------------------
 
-    def _connection(self) -> AcpConnection:
+    def _connection(self, model: str | None = None) -> AcpConnection:
+        req_model = _mux_model_env_value(model) if self._spawn_accepts_model else ""
         with self._spawn_lock:
             with self.lock:
                 conn = self.conn
-            if conn is not None and not conn.exited:
+                model_changed = self._spawn_accepts_model and req_model != self._conn_model
+            if conn is not None and not conn.exited and not model_changed:
                 return conn
             if conn is not None:
+                with self.lock:
+                    if self.conn is conn:
+                        self.conn = None
                 conn.close()
-            conn = self._spawn(self.key, self.cwd)
+            if self._spawn_accepts_model:
+                conn = self._spawn(self.key, self.cwd, model=req_model or None)
+            else:
+                conn = self._spawn(self.key, self.cwd)
             with self.lock:
                 if not self.closed:
                     self.conn = conn
+                    self._conn_model = req_model
                     return conn
             conn.close()  # the conversation was closed while this child was spawning (e.g. a cancelled guest)
             raise CancelledByUser("conversation closed while starting Antigravity")
@@ -1010,7 +1159,7 @@ class Conversation:
                          model: str | None, tools_fp: str, token: threading.Event,
                          thinking: str | None = None) -> None:
         """Open a fresh session for generation ``gen`` without holding self.lock, then install it."""
-        conn = self._connection()
+        conn = self._connection(model)
         server = ParkedMcpServer(mcp_tools(tools), lambda call: self._on_call(gen, call), deadline=self.call_deadline,
                                  on_deadline=lambda call: self._on_deadline(gen, call)).start()
         gate = PermissionGate(server.server_name, server.tool_names,
@@ -1019,8 +1168,30 @@ class Conversation:
         try:
             session = new_session(conn, mcp_server=server.acp_mcp_server_config(), gate=gate, model=model,
                                   thinking=thinking)
-        except Exception:
+        except Exception as exc:
             server.close()
+            failure = _provider_failure_class(exc)
+            if failure == "model-unsupported":
+                raise self._fail(
+                    gen,
+                    "model-unsupported",
+                    ModelUnsupported(f"Antigravity ACP model unsupported: {exc}"),
+                    drop_conn=True,
+                ) from None
+            if failure == "quota":
+                raise self._fail(
+                    gen,
+                    "rate-limit",
+                    RateLimited(f"Antigravity ACP request failed: {type(exc).__name__}: {exc}"),
+                    drop_conn=True,
+                ) from None
+            if failure in ("auth", "replay-suppressed"):
+                raise self._fail(
+                    gen,
+                    failure,
+                    ProviderError(f"Antigravity ACP request failed: {type(exc).__name__}: {exc}"),
+                    drop_conn=True,
+                ) from None
             raise
         abort: BaseException | None = None
         with self.lock:
@@ -1054,6 +1225,16 @@ class Conversation:
         assert session is not None
         if self.server is not None:
             self.server.clear_completed()
+        # Sent-context estimate for completion.usage (contract rule 1): text
+        # blocks plus image blocks priced at Core's current per-image cost —
+        # a valid anchor makes Core skip its own image-aware rough estimate,
+        # so under-counting images here would suppress needed compaction.
+        self._sent_est += sum(
+            estimate_tokens(str(b.get("text") or "")) for b in blocks if isinstance(b, dict)
+        )
+        self._sent_est += image_estimate_tokens(
+            sum(1 for b in blocks if isinstance(b, dict) and b.get("type") == "image")
+        )
         self.text, self.reasoning = [], []
         self.occupancy, self.frame_usage = None, None
         self.last_activity = time.monotonic()
@@ -1072,6 +1253,7 @@ class Conversation:
         session, server, thread = self.session, self.server, self.prompt_thread
         self.session, self.server, self.prompt_thread = None, None, None
         self.gen += 1
+        self._sent_est = self._gen_output_est = 0  # a fresh native session starts with empty server context
         self.retire_reason = reason
         self.handed = []
         self.guard, self.guard_refusals = set(), 0
@@ -1107,9 +1289,31 @@ class Conversation:
             call.answer("session retired", is_error=True)  # straggler from a retired session (M1)
             return
         if (call.name, canonical_args(call.arguments)) in self.guard:
-            self.guard_refusals += 1
+            refusals = 0
+            with self.lock:
+                # Re-check generation under the lock (round-2 review P2):
+                # _retire may have advanced gen and reset the counters
+                # between the fast-path check and this acquisition — a stale
+                # callback must not charge or increment the NEW session.
+                stale = gen != self.gen
+                if not stale:
+                    self.guard_refusals += 1
+                    refusals = self.guard_refusals
+                    # The server GENERATED this call and will see the
+                    # GUARD_TEXT tool result: both occupy the native context
+                    # even though the adapter never hands the call to Hermes.
+                    # Charge them to the turn's output estimate so later
+                    # resumes do not under-count.
+                    self._gen_output_est += (
+                        estimate_tokens(str(call.name or ""))
+                        + estimate_tokens(canonical_args(call.arguments))
+                        + estimate_tokens(GUARD_TEXT)
+                    )
+            if stale:
+                call.answer("session retired", is_error=True)
+                return
             call.answer(GUARD_TEXT, is_error=True)  # replay guard: never handed to Hermes twice
-            if self.guard_refusals >= 2:
+            if refusals >= 2:
                 self.events.put((gen, "guard-loop", None))
             return
         self.last_activity = time.monotonic()
@@ -1125,8 +1329,9 @@ class Conversation:
     # ---- waiting ---------------------------------------------------------------------------------------------
 
     def _observe_usage_frame(self, u: dict[str, Any]) -> None:
-        # Frames feed the OCCUPANCY and telemetry channels only; since issue #102
-        # nothing feeds ``completion.usage`` (Core's occupancy anchor stays None).
+        # Frames feed the OCCUPANCY and telemetry channels only; server-reported
+        # readings never feed ``completion.usage`` (usage_contract rule 1 — that
+        # channel carries only this adapter's own text estimate).
         if usage_update_valid(u):
             occ: dict[str, int | float] = dict(self.occupancy or {})
             for key in ("used", "size"):
@@ -1242,6 +1447,26 @@ class Conversation:
         self._flush_usage(retired_usage)
         return exc
 
+    def _turn_usage(self, calls: list[Any]) -> Any:  # lock held
+        """Adapter-local usage estimate for the turn being returned (contract rule 1).
+
+        ``prompt_tokens`` = everything this adapter has sent into the current
+        native session plus everything the server has generated in it;
+        ``completion_tokens`` = this turn's text + reasoning + handed-out tool
+        calls.  Server-reported readings are never consulted here — the
+        estimate is built solely from text this adapter observed.
+        """
+        reasoning_est = estimate_tokens("".join(self.reasoning))
+        output_est = estimate_tokens("".join(self.text)) + reasoning_est
+        for call in calls:
+            output_est += (estimate_tokens(str(getattr(call, "name", "") or ""))
+                           + estimate_tokens(canonical_args(getattr(call, "arguments", None))))
+        usage = estimated_completion_usage(
+            self._sent_est + self._gen_output_est, output_est, reasoning_est
+        )
+        self._gen_output_est += output_est  # the server keeps this output in context for later turns
+        return usage
+
     def _await(self, messages: list[dict[str, Any]], gen: int, token: threading.Event) -> dict:
         while True:
             if token.is_set():
@@ -1254,8 +1479,8 @@ class Conversation:
             self._drain_updates(gen)
             conn = self.conn
             if conn is not None and conn.saw_rate_limit:
-                raise self._fail(gen, "rate-limit", RateLimited("Antigravity reported 429 RESOURCE_EXHAUSTED; "
-                                                               "not retried"), drop_conn=True)
+                raise self._fail(gen, "rate-limit", RateLimited("Antigravity reported 429 RESOURCE_EXHAUSTED"),
+                                 drop_conn=True)
             try:
                 egen, kind, payload = self.events.get(timeout=0.2)
             except queue.Empty:
@@ -1301,13 +1526,14 @@ class Conversation:
                         continue  # retired/cancelled meanwhile: the loop top raises
                     self.handed = calls
                     self.view = view_after(messages, handed_out=tuple(c.id for c in calls), live=True)
+                    turn_usage = self._turn_usage(calls)
                     if self.stateless:
                         retired_usage = self._retire("stateless-handout")  # children continue through replay (component 9)
                     elif self.terminal_tools and all(c.name in self.terminal_tools for c in calls):
                         retired_usage = self._retire("terminal-handout")  # caller ends on this tool (e.g. SubagentHandback)
                 self._flush_usage(retired_usage)
                 return {"text": "".join(self.text), "reasoning": "".join(self.reasoning), "tool_calls": calls,
-                        "finish_reason": "tool_calls", "usage": None,
+                        "finish_reason": "tool_calls", "usage": turn_usage,
                         "usage_observation": self._usage_observation()}
             if kind == "end":
                 self._drain_updates(gen)
@@ -1320,52 +1546,77 @@ class Conversation:
                     if not self.nudged and payload.stop_reason == "end_turn" and degenerate(reply):
                         self.nudged = True
                         logger.info("acp-mcp: degenerate final reply (%d chars); asking once more", len(reply))
+                        # The degenerate reply AND that attempt's reasoning stay
+                        # in the server context: charge both before the nudge's
+                        # _start_prompt resets the turn text.
+                        self._gen_output_est += (
+                            estimate_tokens(reply) + estimate_tokens("".join(self.reasoning))
+                        )
                         self._start_prompt(gen, [{"type": "text", "text": NUDGE_TEXT.format(reply=reply.strip())}])
                         continue
                     self.guard, self.guard_refusals = set(), 0
                     self.view = view_after(messages)
                     if self.server is not None:
                         self.server.clear_completed()
-                    # Issue #102: ``completion.usage`` is always None. The prompt-result
-                    # breakdown is a per-turn consumption sum, never a verified
-                    # single-request occupancy reading, and Core treats prompt_tokens as
-                    # its occupancy anchor; Core's local-estimate fallback governs
-                    # compression. The breakdown stays visible only in the raw prompt
-                    # result (frames) for the live canary's telemetry report.
+                    # completion.usage carries the adapter-local estimate
+                    # (usage_contract rule 1); the prompt-result breakdown is a
+                    # per-turn consumption sum and never enters it. The
+                    # breakdown stays visible only in the raw prompt result
+                    # (frames) for the live canary's telemetry report.
+                    turn_usage = self._turn_usage([])
                 return {"text": "".join(self.text), "reasoning": "".join(self.reasoning), "tool_calls": [],
-                        "finish_reason": payload.finish_reason, "usage": None,
+                        "finish_reason": payload.finish_reason, "usage": turn_usage,
                         "usage_observation": self._usage_observation()}
             if kind == "guard-loop":
                 self._drain_updates(gen)
                 retired_usage = []
+                turn_usage = None
                 with self.lock:
                     if self.gen == gen:
+                        turn_usage = self._turn_usage([])  # before _retire resets the accumulators
                         retired_usage = self._retire("guard-loop")
                     self.view = replace(view_after(messages), retired=True)
                 self._flush_usage(retired_usage)
                 return {"text": GUARD_LOOP_TEXT, "reasoning": "", "tool_calls": [], "finish_reason": "stop",
-                        "usage": None,
+                        "usage": turn_usage,
                         "usage_observation": self._usage_observation()}
             if kind == "foreign":
                 raise self._fail(gen, "native-tool", ProviderError("agy attempted a native tool; session cancelled"),
                                  drop_conn=True)
-            # error
-            raise self._fail(gen, "error", ProviderError(
-                f"Antigravity ACP request failed: {type(payload).__name__}: {payload}"))
+            # error — a provider failure the mux (or the official server) reported
+            # as a JSON-RPC error, or a dead child with a classified stderr.  A
+            # quota/auth class means the mux already quarantined the bound lane,
+            # so the warm child must be dropped even when stderr carried no 429
+            # line (issue #116): otherwise the next turn stays pinned to the
+            # quarantined lane.  A replay-suppressed failure quarantines the lane
+            # the same way but must never be replayed.
+            failure = _provider_failure_class(payload)
+            detail = f"Antigravity ACP request failed: {type(payload).__name__}: {payload}"
+            if failure == "model-unsupported":
+                raise self._fail(gen, "model-unsupported", ModelUnsupported(detail), drop_conn=True)
+            if failure == "quota":
+                raise self._fail(gen, "rate-limit", RateLimited(detail), drop_conn=True)
+            if failure == "auth":
+                raise self._fail(gen, "auth", ProviderError(detail), drop_conn=True)
+            if failure == "replay-suppressed":
+                raise self._fail(gen, "replay-suppressed", ProviderError(detail), drop_conn=True)
+            raise self._fail(gen, "error", ProviderError(detail))
 
 
 class Registry:
     """Process-global conversations keyed by the Hermes conversation key; idle ones are reaped."""
 
-    def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float = IDLE_TTL_SECONDS):
+    def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float = IDLE_TTL_SECONDS,
+                 max_failovers: int = 1):
         self._spawn = spawn
         self._idle_ttl = idle_ttl
+        self._max_failovers = max_failovers
         self._lock = threading.Lock()
         self._conversations: dict[str, Conversation] = {}
 
     def get(self, key: str) -> Conversation:
         if not key:
-            return Conversation("", self._spawn, stateless=True)
+            return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers)
         now = time.monotonic()
         with self._lock:
             idle = [k for k, c in self._conversations.items()
@@ -1376,16 +1627,18 @@ class Registry:
                 # A cancelled conversation is terminal: its warm child is already
                 # reaped; the next turn gets a fresh one carrying the same fence so
                 # the rendered replay prefix stays byte-identical across the stop.
-                conv = Conversation(key, self._spawn, fence=conv.fence)
+                conv = Conversation(key, self._spawn, fence=conv.fence,
+                                  max_failovers=self._max_failovers)
                 self._conversations[key] = conv
             elif conv is None:
-                conv = self._conversations[key] = Conversation(key, self._spawn)
+                conv = self._conversations[key] = Conversation(key, self._spawn,
+                                                            max_failovers=self._max_failovers)
         for c in reaped:
             c.close()
         return conv
 
     def guest(self) -> Conversation:
-        return Conversation("", self._spawn, stateless=True)
+        return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers)
 
     def close_all(self) -> None:
         with self._lock:
